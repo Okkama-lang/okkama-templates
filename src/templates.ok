@@ -1,0 +1,351 @@
+module templates;
+
+// Templates in the style of Template Toolkit 2 for HTML pages, email and
+// reports: compiled once, rendered with read-only JSON data, composed only
+// from a library of named templates.
+//
+//     let library = TemplateLibrary(
+//         sources: [
+//             "page": "<main>[% content %]</main>",
+//             "orders": "[% WRAPPER page %][% FOREACH order IN orders %][% INCLUDE item %][% END %][% END %]",
+//             "item": "<p>[% order.number %]: [% order.total %]</p>"
+//         ],
+//         mode: TemplateMode.html
+//     ).compiled();
+//     library.render(name: "orders", data: ParsedJson(text).root());
+//
+// The library is the only place templates come from: there is no file, no
+// network, no call into application objects, no plugin and no code. Every
+// template is compiled when compiled() is called, so a syntax error, an
+// unknown INCLUDE and an unsafe HTML position surface before any render.
+// See the README for the syntax and how it differs from Template Toolkit.
+
+import "json" take Json, ParsedJson;
+import "value" take TemplateFailure;
+import "engine" take TemplateLimits, TemplateBody, TemplateRun, TemplateScope;
+import "syntax" take TemplateSource;
+
+// How values are written.
+enum TemplateMode = (
+    // Values escaped for HTML; positions where that is not safe refused.
+    html,
+    // Values as they are: email, reports, plain text.
+    text
+);
+
+// Named template sources, not yet compiled.
+object TemplateLibrary {
+    has sources is %string:string;
+    has mode is TemplateMode;
+    has limits is TemplateLimits;
+
+    // sources by name, written in mode, within limits.
+    TemplateLibrary(
+        sources is %string:string,
+        mode is TemplateMode,
+        limits is TemplateLimits = TemplateLimits()
+    ) {
+        self.sources = sources;
+        self.mode = mode;
+        self.limits = limits;
+    }
+
+    // Every template compiled; TemplateFailure when one cannot be.
+    compiled() is CompiledTemplates {
+        let names = sources.keys();
+        let html = mode == TemplateMode.html;
+        let bodies is %string:TemplateBody = names.reduce([:]) -> all, name {
+            let body = TemplateSource(
+                name: name,
+                text: sources[name],
+                html: html,
+                limits: limits,
+                names: names
+            ).body();
+            let one is %string:TemplateBody = [name: body];
+            all + one;
+        };
+        CompiledTemplates(bodies: bodies, html: html, limits: limits);
+    }
+}
+
+// A compiled library: render any of its templates, any number of times.
+object CompiledTemplates {
+    has bodies is %string:TemplateBody;
+    has html is bool;
+    has limits is TemplateLimits;
+
+    // bodies, rendered as HTML or text within limits.
+    CompiledTemplates(bodies is %string:TemplateBody, html is bool, limits is TemplateLimits) {
+        self.bodies = bodies;
+        self.html = html;
+        self.limits = limits;
+    }
+
+    // The output of the template called name over data; TemplateFailure
+    // with the template, line, column and include trace when it fails.
+    render(name is string, data is Json) is string {
+        confirm bodies.has(name)
+            else throw TemplateFailure.include("", "no template named " + name, "");
+        let run = TemplateRun(bodies: bodies, html: html, limits: limits);
+        bodies[name].render(TemplateScope(data), run, name);
+    }
+}
+
+// The text of a failure, for tests.
+hidden object FailureText {
+    has failure is TemplateFailure;
+
+    FailureText(failure is TemplateFailure) {
+        self.failure = failure;
+    }
+
+    text() is string {
+        match failure {
+            case TemplateFailure.syntax(at, message) {
+                "syntax " + at + " " + message;
+            }
+            case TemplateFailure.missing(at, path, trace) {
+                "missing " + at + " " + path + " in " + trace;
+            }
+            case TemplateFailure.wrong_kind(at, message, trace) {
+                "kind " + at + " " + message + " in " + trace;
+            }
+            case TemplateFailure.include(at, message, _trace) {
+                "include " + at + " " + message;
+            }
+            case TemplateFailure.unsafe(at, message) {
+                "unsafe " + at + " " + message;
+            }
+            case TemplateFailure.limit(what, bound, _trace) {
+                "limit " + what + " " + bound.string();
+            }
+        }
+    }
+}
+
+// Renders one template, or the failure's text.
+hidden object Tried {
+    has sources is %string:string;
+    has mode is TemplateMode;
+    has limits is TemplateLimits;
+
+    Tried(
+        sources is %string:string,
+        mode is TemplateMode = TemplateMode.html,
+        limits is TemplateLimits = TemplateLimits()
+    ) {
+        self.sources = sources;
+        self.mode = mode;
+        self.limits = limits;
+    }
+
+    render(name is string, data is string) is string {
+        try {
+            TemplateLibrary(sources: sources, mode: mode, limits: limits).compiled().render(
+                name: name,
+                data: ParsedJson(data).root()
+            );
+        }
+        catch failure is TemplateFailure {
+            FailureText(failure).text();
+        };
+    }
+}
+
+test "values, dotted names, literals and the size of lists" {
+    let tried = Tried(
+        sources: [
+            "t": "[% user.name %] has [% user.tags.size %] tags, [% 'x' %] [% 42 %] [% user.admin %]"
+        ]
+    );
+    test.is(
+        tried.render("t", "{\"user\":{\"name\":\"Ada\",\"tags\":[1,2],\"admin\":false}}"),
+        "Ada has 2 tags, x 42 false"
+    );
+}
+
+test "IF, ELSIF and ELSE take strict booleans; comparisons need values of one kind" {
+    let tried = Tried(sources: [
+        "t": "[% IF n > 10 %]big[% ELSIF n == 10 %]ten[% ELSE %]small[% END %]",
+        "s": "[% IF name %]x[% END %]",
+        "m": "[% IF n == 'ten' %]x[% END %]",
+        "b": "[% IF name.size > 0 AND NOT (n < 0) %]yes[% END %]"
+    ]);
+    test.is(tried.render("t", "{\"n\":11}"), "big");
+    test.is(tried.render("t", "{\"n\":10}"), "ten");
+    test.is(tried.render("t", "{\"n\":1.5}"), "small");
+    test.is(
+        tried.render("s", "{\"name\":\"x\"}"),
+        "kind s:1:1 a condition must be true or false; compare it, or use .size in s"
+    );
+    test.is(
+        tried.render("m", "{\"n\":10}"),
+        "kind m:1:1 only two strings, two numbers, two booleans or two nulls compare in m"
+    );
+    test.is(tried.render("b", "{\"name\":\"x\",\"n\":3}"), "yes");
+}
+
+test "FOREACH binds its item and loop locally" {
+    let tried = Tried(sources: [
+        "t": "[% FOREACH item IN items %][% loop.count %]/[% loop.size %]:[% item %][% IF NOT loop.last %], [% END %][% END %]|[% item %]",
+        "n": "[% FOREACH x IN rows %][% FOREACH x IN x %][% x %][% END %];[% END %]",
+        "e": "[% FOREACH x IN rows %]x[% END %]"
+    ]);
+    test.is(
+        tried.render("t", "{\"items\":[\"a\",\"b\"],\"item\":\"outer\"}"),
+        "1/2:a, 2/2:b|outer"
+    );
+    test.is(tried.render("n", "{\"rows\":[[1,2],[3]]}"), "12;3;");
+    test.is(tried.render("e", "{\"rows\":{}}"), "kind e:1:1 FOREACH needs a list in e");
+}
+
+test "missing data fails unless a default is asked for; null is not shown" {
+    let tried = Tried(sources: [
+        "t": "[% user.nick %]",
+        "d": "[% user.nick | default('anonymous') %] [% note | default('-') %] [% empty | default('none') %]",
+        "n": "[% note %]"
+    ]);
+    test.is(tried.render("t", "{\"user\":{}}"), "missing t:1:1 user.nick in t");
+    test.is(tried.render("d", "{\"user\":{},\"note\":null,\"empty\":\"\"}"), "anonymous - none");
+    test.is(
+        tried.render("n", "{\"note\":null}"),
+        "kind n:1:1 null cannot be shown; use | default in n"
+    );
+}
+
+test "filters are upper, lower, trim and default only" {
+    let tried = Tried(sources: ["t": "[% name | trim | upper %] [% name | lower | trim %]"]);
+    test.is(tried.render("t", "{\"name\":\"  Ada \"}"), "ADA ada");
+    test.is(
+        Tried(sources: ["x": "[% name | html %]"]).render("x", "{\"name\":\"a\"}"),
+        "syntax x:1:1 unknown filter html (upper, lower, trim, default)"
+    );
+}
+
+test "HTML mode escapes values in text and quoted attributes and refuses the rest" {
+    let page = "<p title=\"[% v %]\" class='[% v %]'>[% v %]</p>";
+    test.is(
+        Tried(sources: ["t": page]).render("t", "{\"v\":\"<b>\\\"&'</b>\"}"),
+        "<p title=\"&lt;b&gt;&quot;&amp;&#39;&lt;/b&gt;\" class='&lt;b&gt;&quot;&amp;&#39;&lt;/b&gt;'>&lt;b&gt;&quot;&amp;&#39;&lt;/b&gt;</p>"
+    );
+    let refusals is @string = [
+        "<a href=\"[% v %]\">x</a>",
+        "<p class=[% v %]>",
+        "<script>var x = '[% v %]';</script>",
+        "<p onclick=\"[% v %]\">",
+        "<!-- [% v %] -->",
+        "<[% v %]>"
+    ].map() -> source {
+        Tried(sources: ["t": source]).render("t", "{}");
+    };
+    test.is(refusals, [
+        "unsafe t:1:10 a value the href attribute takes a URL or CSS, which this engine does not check",
+        "unsafe t:1:10 a value in an unquoted attribute value",
+        "unsafe t:1:18 a value in <script>",
+        "unsafe t:1:13 a value an event attribute (onclick) runs script",
+        "unsafe t:1:6 a value in a comment",
+        "unsafe t:1:2 a value inside a tag",
+    ]);
+    test.is(
+        Tried(sources: ["t": "<a href=\"[% v %]\">"], mode: TemplateMode.text).render(
+            "t",
+            "{\"v\":\"<x>\"}"
+        ),
+        "<a href=\"<x>\">"
+    );
+}
+
+test "INCLUDE takes named arguments in a scope of its own; WRAPPER's content is not escaped twice" {
+    let tried = Tried(sources: [
+        "page": "<main>[% content %]</main>",
+        "item": "<li>[% label %] ([% n %])</li>",
+        "list": "[% WRAPPER page %]<ul>[% FOREACH x IN xs %][% INCLUDE item label=x, n=loop.count %][% END %]</ul>[% END %][% label | default('-') %]",
+        "fake": "[% content %]"
+    ]);
+    test.is(
+        tried.render("list", "{\"xs\":[\"<a>\",\"b\"]}"),
+        "<main><ul><li>&lt;a&gt; (1)</li><li>b (2)</li></ul></main>-"
+    );
+    // A value called content is data, escaped like any other.
+    test.is(tried.render("fake", "{\"content\":\"<b>x</b>\"}"), "&lt;b&gt;x&lt;/b&gt;");
+}
+
+test "wrapped markup stands only in text" {
+    let tried = Tried(
+        sources: ["page": "<p title=\"[% content %]\">", "t": "[% WRAPPER page %]<b>x</b>[% END %]"]
+    );
+    test.is(tried.render("t", "{}"), "unsafe page:1:11 rendered markup can only stand in text");
+}
+
+test "unknown directives, unknown names, broken blocks and cycles are refused" {
+    test.is(
+        Tried(sources: ["t": "[% SET x = 1 %]"]).render("t", "{}"),
+        "syntax t:1:1 SET is not supported by this engine"
+    );
+    test.is(
+        Tried(sources: ["t": "[% INCLUDE nowhere %]"]).render("t", "{}"),
+        "include t:1:1 no template named nowhere"
+    );
+    test.is(
+        Tried(sources: ["t": "[% IF x == 1 %]"]).render("t", "{}"),
+        "syntax t:1:1 IF without END"
+    );
+    test.is(
+        Tried(sources: ["t": "a\n[% END %]"]).render("t", "{}"),
+        "syntax t:2:1 END without a block to close"
+    );
+    test.is(Tried(sources: ["t": "[% x +"]).render("t", "{}"), "syntax t:1:1 [% without %]");
+    test.is(
+        Tried(sources: ["a": "[% INCLUDE b %]", "b": "[% INCLUDE a %]"]).render("a", "{}"),
+        "include b:1:1 cycle: a > b > a"
+    );
+}
+
+test "every bound is kept" {
+    let small = TemplateLimits(source: 40, nesting: 2, includes: 2, iterations: 3, output: 10);
+    test.is(
+        Tried(sources: ["t": "12345678901234567890123456789012345678901"], limits: small).render(
+            "t",
+            "{}"
+        ),
+        "limit source characters of t 40"
+    );
+    test.is(
+        Tried(
+            sources: ["t": "[%IF a%][%IF a%][%IF a%][%END%][%END%][%END%]"],
+            limits: TemplateLimits(nesting: 2)
+        ).render("t", "{\"a\":true}"),
+        "limit nesting in t 2"
+    );
+    test.is(
+        Tried(sources: ["t": "[%FOREACH x IN xs%][%END%]"], limits: small).render(
+            "t",
+            "{\"xs\":[1,2,3,4]}"
+        ),
+        "limit loop iterations 3"
+    );
+    test.is(
+        Tried(sources: ["t": "[% x %]"], limits: small).render("t", "{\"x\":\"12345678901\"}"),
+        "limit output characters 10"
+    );
+    test.is(
+        Tried(
+            sources: ["a": "[%INCLUDE b%]", "b": "[%INCLUDE c%]", "c": "[%INCLUDE d%]", "d": "x"],
+            limits: small
+        ).render("a", "{}"),
+        "limit include depth 2"
+    );
+}
+
+test "a compiled library renders many data sets; chomping removes line breaks" {
+    let library = TemplateLibrary(
+        sources: ["t": "<ul>\n[%- FOREACH x IN xs -%]\n<li>[% x %]</li>\n[%- END -%]\n</ul>"],
+        mode: TemplateMode.html
+    ).compiled();
+    test.is(
+        library.render(name: "t", data: ParsedJson("{\"xs\":[1,2]}").root()),
+        "<ul><li>1</li><li>2</li></ul>"
+    );
+    test.is(library.render(name: "t", data: ParsedJson("{\"xs\":[]}").root()), "<ul></ul>");
+}

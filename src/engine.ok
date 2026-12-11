@@ -1,0 +1,603 @@
+module templates/engine;
+
+// The compiled form of a template and how it renders: expressions, nodes,
+// scopes and the bounds of one render. Built by templates/syntax, used
+// through templates.
+
+import "json" take Json, JsonField, JsonKind;
+import "async/atomic" take Atomic;
+import "strings/buffer" take TextBuffer;
+import "value" take TemplateValue, TemplateValueKind, TemplateFailure, TemplateLocation;
+import "html" take HtmlPlace, HtmlEscaped;
+
+// The bounds of one library and its renders.
+object TemplateLimits {
+    has source, nesting, includes, iterations, output is int;
+
+    // Characters of one template's source, nesting of blocks in one template,
+    // depth of INCLUDE and WRAPPER, loop iterations and output characters of one
+    // render.
+    TemplateLimits(
+        source is int = 1048576,
+        nesting is int = 32,
+        includes is int = 16,
+        iterations is int = 100000,
+        output is int = 4194304
+    ) {
+        confirm source > 0 && nesting > 0 && includes > 0 && iterations > 0 && output > 0
+            else throw TemplateFailure.limit("a bound", 0, "bounds must be positive");
+        self.source = source;
+        self.nesting = nesting;
+        self.includes = includes;
+        self.iterations = iterations;
+        self.output = output;
+    }
+
+    // What the compiler and the renderer read.
+    cap Bounds {
+        // Characters of one template's source.
+        source is int {
+            source;
+        }
+
+        // Nesting of blocks in one template.
+        nesting is int {
+            nesting;
+        }
+
+        // Depth of INCLUDE and WRAPPER.
+        includes is int {
+            includes;
+        }
+
+        // Loop iterations of one render.
+        iterations is int {
+            iterations;
+        }
+
+        // Output characters of one render.
+        output is int {
+            output;
+        }
+    }
+}
+
+// The names a render can see: the data, and local names of loops, includes
+// and wrappers, which shadow it.
+object TemplateScope {
+    has root is Json;
+    has locals is %string:TemplateValue;
+
+    // The data alone.
+    TemplateScope(root is Json) {
+        self.root = root;
+        locals = [:];
+    }
+
+    // root with locals.
+    TemplateScope(root is Json, locals is %string:TemplateValue) {
+        self.root = root;
+        self.locals = locals;
+    }
+
+    // A scope with name bound to value as well; this one does not change.
+    bound(name is string, value is TemplateValue) is TemplateScope {
+        let added is %string:TemplateValue = [name: value];
+        TemplateScope(root: root, locals: locals + added);
+    }
+
+    // The value at a dotted path; missing when any part is absent. `size` of
+    // a list, an object or a string is its length.
+    value(parts is @string) is TemplateValue {
+        let first = parts[0];
+        let start = if locals.has(first) {
+            locals[first];
+        }
+        else if root.kind() == JsonKind.object_value && root.has(first) {
+            TemplateValue(root.get(first));
+        }
+        else {
+            TemplateValue(missing: first);
+        };
+        (1..parts.size()).reduce(start) -> found, index {
+            let part = parts[index];
+            let path = parts.slice(0, index + 1).join(".");
+            if found::Spec::kind != TemplateValueKind.json {
+                TemplateValue(missing: path);
+            }
+            else {
+                let json = found.json();
+                match json.kind() {
+                    case JsonKind.object_value {
+                        if json.has(part) {
+                            TemplateValue(json.get(part));
+                        }
+                        else if part == "size" {
+                            TemplateValue(Json(json.size()));
+                        }
+                        else {
+                            TemplateValue(missing: path);
+                        }
+                    }
+                    case JsonKind.array_value {
+                        if part == "size" {
+                            TemplateValue(Json(json.size()));
+                        }
+                        else {
+                            TemplateValue(missing: path);
+                        }
+                    }
+                    case JsonKind.string_value {
+                        if part == "size" {
+                            TemplateValue(Json(json.text().length()));
+                        }
+                        else {
+                            TemplateValue(missing: path);
+                        }
+                    }
+                    case _ {
+                        TemplateValue(missing: path);
+                    }
+                }
+            }
+        };
+    }
+}
+
+// The compiled templates a render may include, and its running bounds.
+object TemplateRun {
+    has bodies is %string:TemplateBody;
+    has html is bool;
+    has limits is TemplateLimits;
+    has iterations, written is Atomic<int>;
+
+    // A render over bodies.
+    TemplateRun(bodies is %string:TemplateBody, html is bool, limits is TemplateLimits) {
+        self.bodies = bodies;
+        self.html = html;
+        self.limits = limits;
+        iterations = Atomic(0);
+        written = Atomic(0);
+    }
+
+    // Whether values are escaped as HTML.
+    html() is bool {
+        html;
+    }
+
+    // The template called name.
+    body(name is string, location is TemplateLocation, trace is string) is TemplateBody {
+        confirm bodies.has(name)
+            else throw TemplateFailure.include(location.text(), "no template named " + name, trace);
+        bodies[name];
+    }
+
+    // Counts one loop iteration.
+    iterated(trace is string) is void {
+        iterations.replace(iterations.value() + 1);
+        confirm iterations.value() <= limits::Bounds::iterations
+            else throw TemplateFailure.limit("loop iterations", limits::Bounds::iterations, trace);
+    }
+
+    // Counts written text.
+    wrote(text is string, trace is string) is string {
+        written.replace(written.value() + text.length());
+        confirm written.value() <= limits::Bounds::output
+            else throw TemplateFailure.limit("output characters", limits::Bounds::output, trace);
+        text;
+    }
+
+    // How deep includes may go.
+    includes() is int {
+        limits::Bounds::includes;
+    }
+}
+
+// An expression.
+role TemplateExpression {
+    // Its value in scope.
+    value(scope is TemplateScope, trace is string) is TemplateValue;
+}
+
+// A piece of a template.
+role TemplateNode {
+    // Its output in scope.
+    render(scope is TemplateScope, run is TemplateRun, trace is string) is string;
+}
+
+// A compiled template: its name and its nodes.
+object TemplateBody {
+    has name is string;
+    has nodes is @TemplateNode;
+
+    // name's nodes.
+    TemplateBody(name is string, nodes is @TemplateNode) {
+        self.name = name;
+        self.nodes = nodes;
+    }
+
+    // Its output in scope.
+    render(scope is TemplateScope, run is TemplateRun, trace is string) is string {
+        TemplateNodes(nodes).render(scope, run, trace);
+    }
+}
+
+// Several nodes one after another.
+object TemplateNodes {
+    has nodes is @TemplateNode;
+
+    // nodes in order.
+    TemplateNodes(nodes is @TemplateNode) {
+        self.nodes = nodes;
+    }
+
+    // Their output, joined.
+    render(scope is TemplateScope, run is TemplateRun, trace is string) is string {
+        let buffer = TextBuffer();
+        for nodes -> node {
+            buffer.write(node.render(scope, run, trace));
+        }
+        buffer.string();
+    }
+}
+
+// A literal: a string, a number, true, false or null.
+object TemplateLiteral does TemplateExpression {
+    has json is Json;
+
+    // The literal json.
+    TemplateLiteral(json is Json) {
+        self.json = json;
+    }
+
+    // Its value in scope.
+    value(scope is TemplateScope, trace is string) is TemplateValue {
+        TemplateValue(json);
+    }
+}
+
+// A dotted name: `order.customer.name`.
+object TemplateLookup does TemplateExpression {
+    has parts is @string;
+
+    // The path in parts.
+    TemplateLookup(parts is @string) {
+        self.parts = parts;
+    }
+
+    // Its value in scope.
+    value(scope is TemplateScope, trace is string) is TemplateValue {
+        scope.value(parts);
+    }
+}
+
+// not, and, or, comparisons and filters.
+object TemplateOperation does TemplateExpression {
+    has operator is string;
+    has operands is @TemplateExpression;
+    has location is TemplateLocation;
+
+    // operator over operands, at location.
+    TemplateOperation(
+        operator is string,
+        operands is @TemplateExpression,
+        location is TemplateLocation
+    ) {
+        self.operator = operator;
+        self.operands = operands;
+        self.location = location;
+    }
+
+    // Its value in scope.
+    value(scope is TemplateScope, trace is string) is TemplateValue {
+        if operator == "not" {
+            return TemplateValue(Json(!self.truth(operands[0].value(scope, trace), trace)));
+        }
+        if operator == "and" {
+            let left = self.truth(operands[0].value(scope, trace), trace);
+            return TemplateValue(Json(left && self.truth(operands[1].value(scope, trace), trace)));
+        }
+        if operator == "or" {
+            let left = self.truth(operands[0].value(scope, trace), trace);
+            return TemplateValue(Json(left || self.truth(operands[1].value(scope, trace), trace)));
+        }
+        if operator.starts_with("|") {
+            return self.filtered(scope, trace);
+        }
+        let left = self.present(operands[0].value(scope, trace), trace);
+        let right = self.present(operands[1].value(scope, trace), trace);
+        if operator == "==" || operator == "!=" {
+            let compared = left.equal(right);
+            confirm compared.reason() == ""
+                else throw TemplateFailure.wrong_kind(location.text(), compared.reason(), trace);
+            return TemplateValue(Json((compared.order() == 0) == (operator == "==")));
+        }
+        let compared = left.ordered(right);
+        confirm compared.reason() == ""
+            else throw TemplateFailure.wrong_kind(location.text(), compared.reason(), trace);
+        let order = compared.order();
+        let holds = if operator == "<" {
+            order < 0;
+        }
+        else if operator == "<=" {
+            order <= 0;
+        }
+        else if operator == ">" {
+            order > 0;
+        }
+        else {
+            order >= 0;
+        };
+        TemplateValue(Json(holds));
+    }
+
+    // A condition's value: true or false, nothing else.
+    truth(value is TemplateValue, trace is string) is bool {
+        let present = self.present(value, trace);
+        confirm present::Spec::kind == TemplateValueKind.json
+            && present.json().kind() == JsonKind.boolean_value
+            else throw TemplateFailure.wrong_kind(
+                location.text(),
+                "a condition must be true or false; compare it, or use .size",
+                trace
+            );
+        present.json().boolean();
+    }
+
+    hidden present(value is TemplateValue, trace is string) is TemplateValue {
+        confirm value::Spec::kind != TemplateValueKind.missing
+            else throw TemplateFailure.missing(location.text(), value::Spec::path, trace);
+        value;
+    }
+
+    hidden filtered(scope is TemplateScope, trace is string) is TemplateValue {
+        let name = operator.slice(1, operator.length());
+        let origin = operands[0].value(scope, trace);
+        if name == "default" {
+            return if origin.empty(): operands[1].value(scope, trace) else: origin;
+        }
+        let value = self.present(origin, trace);
+        confirm value::Spec::kind == TemplateValueKind.json
+            && value.json().kind() == JsonKind.string_value
+            else throw TemplateFailure.wrong_kind(location.text(), name + " takes a string", trace);
+        let text = value.json().text();
+        TemplateValue(
+            Json(
+                if name == "upper" {
+                    text.upper();
+                }
+                else if name == "lower" {
+                    text.lower();
+                }
+                else {
+                    text.trim();
+                }
+            )
+        );
+    }
+}
+
+// Literal text of the template.
+object TemplateText does TemplateNode {
+    has text is string;
+
+    // text as written.
+    TemplateText(text is string) {
+        self.text = text;
+    }
+
+    // Its output in scope.
+    render(scope is TemplateScope, run is TemplateRun, trace is string) is string {
+        run.wrote(text, trace);
+    }
+}
+
+// `[% expression %]`: a value shown, escaped in HTML mode.
+object TemplateOutput does TemplateNode {
+    has expression is TemplateExpression;
+    has place is HtmlPlace;
+    has location is TemplateLocation;
+
+    // expression shown at location; place is where it lands in HTML.
+    TemplateOutput(
+        expression is TemplateExpression,
+        place is HtmlPlace,
+        location is TemplateLocation
+    ) {
+        self.expression = expression;
+        self.place = place;
+        self.location = location;
+    }
+
+    // Its output in scope.
+    render(scope is TemplateScope, run is TemplateRun, trace is string) is string {
+        let value = expression.value(scope, trace);
+        confirm value::Spec::kind != TemplateValueKind.missing
+            else throw TemplateFailure.missing(location.text(), value::Spec::path, trace);
+        if value::Spec::kind == TemplateValueKind.markup {
+            confirm place == HtmlPlace.text
+                else throw TemplateFailure.unsafe(
+                    location.text(),
+                    "rendered markup can only stand in text"
+                );
+            return run.wrote(value.markup(), trace);
+        }
+        let shown = value.shown();
+        confirm shown.reason() == ""
+            else throw TemplateFailure.wrong_kind(location.text(), shown.reason(), trace);
+        run.wrote(if run.html(): HtmlEscaped(shown.text()).string() else: shown.text(), trace);
+    }
+}
+
+// One branch of an IF: its condition (none for ELSE) and its body.
+object TemplateBranch {
+    has condition is @TemplateExpression;
+    has body is @TemplateNode;
+
+    // body when condition holds; with no condition, always.
+    TemplateBranch(condition is @TemplateExpression, body is @TemplateNode) {
+        self.condition = condition;
+        self.body = body;
+    }
+
+    // Whether it is taken.
+    taken(scope is TemplateScope, trace is string, location is TemplateLocation) is bool {
+        if condition.size() == 0 {
+            return true;
+        }
+        TemplateOperation(operator: "if", operands: condition, location: location).truth(
+            condition[0].value(scope, trace),
+            trace
+        );
+    }
+
+    // Its body's output.
+    render(scope is TemplateScope, run is TemplateRun, trace is string) is string {
+        TemplateNodes(body).render(scope, run, trace);
+    }
+}
+
+// IF … ELSIF … ELSE … END.
+object TemplateIf does TemplateNode {
+    has branches is @TemplateBranch;
+    has location is TemplateLocation;
+
+    // The first branch taken renders.
+    TemplateIf(branches is @TemplateBranch, location is TemplateLocation) {
+        self.branches = branches;
+        self.location = location;
+    }
+
+    // Its output in scope.
+    render(scope is TemplateScope, run is TemplateRun, trace is string) is string {
+        for branches -> branch {
+            if branch.taken(scope, trace, location) {
+                return branch.render(scope, run, trace);
+            }
+        }
+        "";
+    }
+}
+
+// FOREACH item IN list … END, with `loop` (index, count, first, last, size).
+object TemplateForeach does TemplateNode {
+    has name is string;
+    has list is TemplateExpression;
+    has body is @TemplateNode;
+    has location is TemplateLocation;
+
+    // body for each element of list, bound to name.
+    TemplateForeach(
+        name is string,
+        list is TemplateExpression,
+        body is @TemplateNode,
+        location is TemplateLocation
+    ) {
+        self.name = name;
+        self.list = list;
+        self.body = body;
+        self.location = location;
+    }
+
+    // Its output in scope.
+    render(scope is TemplateScope, run is TemplateRun, trace is string) is string {
+        let value = list.value(scope, trace);
+        confirm value::Spec::kind != TemplateValueKind.missing
+            else throw TemplateFailure.missing(location.text(), value::Spec::path, trace);
+        confirm value::Spec::kind == TemplateValueKind.json
+            && value.json().kind() == JsonKind.array_value
+            else throw TemplateFailure.wrong_kind(location.text(), "FOREACH needs a list", trace);
+        let items = value.json().items();
+        let buffer = TextBuffer();
+        for 0..items.size() -> index {
+            run.iterated(trace);
+            let loop_value = Json(
+                JsonField("index", index),
+                JsonField("count", index + 1),
+                JsonField("first", index == 0),
+                JsonField("last", index == items.size() - 1),
+                JsonField("size", items.size())
+            );
+            let inner = scope.bound(name, TemplateValue(items[index])).bound(
+                "loop",
+                TemplateValue(loop_value)
+            );
+            buffer.write(TemplateNodes(body).render(inner, run, trace));
+        }
+        buffer.string();
+    }
+}
+
+// A named argument of INCLUDE or WRAPPER.
+object TemplateArgument {
+    has name is string;
+    has expression is TemplateExpression;
+
+    // name = expression.
+    TemplateArgument(name is string, expression is TemplateExpression) {
+        self.name = name;
+        self.expression = expression;
+    }
+
+    // The scope with it bound.
+    bound(into is TemplateScope, from is TemplateScope, trace is string) is TemplateScope {
+        into.bound(name, expression.value(from, trace));
+    }
+}
+
+// INCLUDE name args, and WRAPPER name args … END (the body is `content`).
+object TemplateInclude does TemplateNode {
+    has name is string;
+    has arguments is @TemplateArgument;
+    has body is @TemplateNode;
+    has wrapper is bool;
+    has location is TemplateLocation;
+
+    // An INCLUDE of name, or with wrapper a WRAPPER around body.
+    TemplateInclude(
+        name is string,
+        arguments is @TemplateArgument,
+        body is @TemplateNode,
+        wrapper is bool,
+        location is TemplateLocation
+    ) {
+        self.name = name;
+        self.arguments = arguments;
+        self.body = body;
+        self.wrapper = wrapper;
+        self.location = location;
+    }
+
+    // Its output in scope.
+    render(scope is TemplateScope, run is TemplateRun, trace is string) is string {
+        let stack = trace.split(" > ");
+        confirm !stack.contains(name)
+            else throw TemplateFailure.include(
+                location.text(),
+                "cycle: " + trace + " > " + name,
+                trace
+            );
+        confirm stack.size() <= run.includes()
+            else throw TemplateFailure.limit("include depth", run.includes(), trace);
+        let target = run.body(name, location, trace);
+        // The included template sees the caller's names and its arguments;
+        // nothing it binds reaches the caller.
+        let with_arguments = arguments.reduce(scope) -> bound, argument {
+            argument.bound(bound, scope, trace);
+        };
+        let inner = if wrapper {
+            let content = TemplateNodes(body).render(scope, run, trace);
+            let made = if run.html() {
+                TemplateValue(markup: content, made: true);
+            }
+            else {
+                TemplateValue(Json(content));
+            };
+            with_arguments.bound("content", made);
+        }
+        else {
+            with_arguments;
+        };
+        target.render(inner, run, trace + " > " + name);
+    }
+}

@@ -1,0 +1,49 @@
+module orders;
+
+// One compiled library, two data sets: an HTML order list in a shared page
+// layout (with an empty state and an item partial), and a plain-text email.
+
+import "pkg/templates/src/templates" take TemplateLibrary, TemplateMode;
+import "json" take ParsedJson;
+import "io/stdout" take Stdout;
+
+main() is int {
+    let pages = TemplateLibrary(
+        sources: [
+            "layout": "<!doctype html>\n<title>[% title %]</title>\n<main>\n[% content %]</main>\n",
+            "order": "<li class=\"order\">[% order.number %]: [% order.customer %], [% order.total %] [% currency | default('EUR') %]</li>\n",
+            "orders": "[%- WRAPPER layout title='Orders' -%]\n" +
+                "[%- IF orders.size == 0 -%]\n<p>No orders yet.</p>\n" +
+                "[%- ELSE -%]\n<ul>\n[% FOREACH order IN orders %][% INCLUDE order %][% END %]</ul>\n" +
+                "[%- END -%]\n[% END -%]"
+        ],
+        mode: TemplateMode.html
+    ).compiled();
+    let out = Stdout();
+    out.write(pages.render(
+        name: "orders",
+        data: ParsedJson(
+            "{\"orders\":[{\"number\":17,\"customer\":\"Ada <ada@example.com>\",\"total\":\"12.50\"}," +
+                "{\"number\":18,\"customer\":\"Bob & Co\",\"total\":\"3.00\"}],\"currency\":\"EUR\"}"
+        ).root()
+    ));
+    out.writeln("----");
+    out.write(pages.render(name: "orders", data: ParsedJson("{\"orders\":[]}").root()));
+    out.writeln("----");
+    let mail = TemplateLibrary(
+        sources: [
+            "receipt": "Hello [% customer %],\n\nYour order [% number %]:\n" +
+                "[% FOREACH line IN lines %]  [% loop.count %]. [% line.item | upper %] x[% line.quantity %]\n[% END %]" +
+                "Total: [% total %]\n"
+        ],
+        mode: TemplateMode.text
+    ).compiled();
+    out.write(mail.render(
+        name: "receipt",
+        data: ParsedJson(
+            "{\"customer\":\"Ada <ada@example.com>\",\"number\":17,\"total\":\"12.50 EUR\"," +
+                "\"lines\":[{\"item\":\"tea\",\"quantity\":2},{\"item\":\"cups\",\"quantity\":1}]}"
+        ).root()
+    ));
+    0;
+}
