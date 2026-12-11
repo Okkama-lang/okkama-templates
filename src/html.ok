@@ -1,0 +1,367 @@
+module templates/html;
+
+// Where in HTML a value lands, decided from the template's own text when it
+// is compiled, and how a value is escaped there.
+//
+// A value may land in text and in a quoted attribute ("…" or '…') of an
+// ordinary attribute. Everywhere else it is refused at compile time: inside a
+// tag or an unquoted attribute, in a comment, in <script> or <style>, in an
+// event attribute (on…), in style and in attributes that take a URL (href,
+// src, action, formaction, srcset, poster, cite, data, background, xlink:href).
+// The context is read from the template's text in source order, the text of
+// every branch included, so a template must be well-formed HTML in that order.
+
+import "strings/buffer" take TextBuffer;
+
+// Where a value lands.
+enum HtmlPlace = (
+    // Text between tags.
+    text,
+    // A quoted value of an ordinary attribute.
+    attribute,
+    // Anywhere a value cannot be escaped safely.
+    refused
+);
+
+// The context after a piece of the template's text.
+object HtmlContext {
+    has state is int;
+    has attribute is string;
+    has raw is string;
+
+    // The start of a document: text.
+    HtmlContext() {
+        state = 0;
+        attribute = "";
+        raw = "";
+    }
+
+    // A context in a given state.
+    HtmlContext(state is int, attribute is string, raw is string) {
+        self.state = state;
+        self.attribute = attribute;
+        self.raw = raw;
+    }
+
+    // Where a value placed now lands, and why it is refused.
+    place() is HtmlVerdict {
+        if state == 0 {
+            return HtmlVerdict(place: HtmlPlace.text, reason: "");
+        }
+        if state == 6 || state == 7 {
+            if attribute.starts_with("on") {
+                return HtmlVerdict(
+                    place: HtmlPlace.refused,
+                    reason: "an event attribute (" + attribute + ") runs script"
+                );
+            }
+            if [
+                "href",
+                "src",
+                "action",
+                "formaction",
+                "srcset",
+                "poster",
+                "cite",
+                "data",
+                "background",
+                "xlink:href",
+                "style"
+            ].contains(attribute) {
+                return HtmlVerdict(
+                    place: HtmlPlace.refused,
+                    reason: "the " + attribute +
+                        " attribute takes a URL or CSS, which this engine does not check"
+                );
+            }
+            return HtmlVerdict(place: HtmlPlace.attribute, reason: "");
+        }
+        let reason = match state {
+            case 3 {
+                "in an attribute name";
+            }
+            case 4 {
+                "in an unquoted attribute value";
+            }
+            case 5 {
+                "in an unquoted attribute value";
+            }
+            case 8 {
+                "in a comment";
+            }
+            case 10 {
+                "after an attribute name";
+            }
+            case 11 {
+                "in <" + raw + ">";
+            }
+            case _ {
+                "inside a tag";
+            }
+        };
+        HtmlVerdict(place: HtmlPlace.refused, reason: reason);
+    }
+
+    // The context after text.
+    after(text is string) is HtmlContext {
+        text.characters().reduce(self) -> context, character {
+            context.step(character.string());
+        };
+    }
+
+    // The context after one character.
+    step(c is string) is HtmlContext {
+        let space = c == " " || c == "\n" || c == "\t" || c == "\r" || c == "\u{0C}";
+        match state {
+            case 0 {
+                if c == "<": HtmlContext(1, "", "") else: self;
+            }
+            case 1 {
+                // Just after <: a tag name, /, ! (comment) or text again.
+                if c == "!" {
+                    HtmlContext(8, "", "");
+                }
+                else if c == "/" || HtmlLetters().letter(c) {
+                    HtmlContext(2, "", raw + if c == "/": "" else: c.lower());
+                }
+                else {
+                    HtmlContext(0, "", "");
+                }
+            }
+            case 2 {
+                // The tag name; raw collects it.
+                if c == ">" {
+                    self.closed();
+                }
+                else if space {
+                    HtmlContext(9, "", raw);
+                }
+                else {
+                    HtmlContext(2, "", raw + c.lower());
+                }
+            }
+            case 9 {
+                // Between attributes.
+                if c == ">" {
+                    self.closed();
+                }
+                else if space || c == "/" {
+                    self;
+                }
+                else {
+                    HtmlContext(3, c.lower(), raw);
+                }
+            }
+            case 3 {
+                if c == "=" {
+                    HtmlContext(4, attribute, raw);
+                }
+                else if c == ">" {
+                    self.closed();
+                }
+                else if space {
+                    HtmlContext(10, attribute, raw);
+                }
+                else {
+                    HtmlContext(3, attribute + c.lower(), raw);
+                }
+            }
+            case 10 {
+                // After an attribute name, before = or the next name.
+                if c == "=" {
+                    HtmlContext(4, attribute, raw);
+                }
+                else if c == ">" {
+                    self.closed();
+                }
+                else if space {
+                    self;
+                }
+                else {
+                    HtmlContext(3, c.lower(), raw);
+                }
+            }
+            case 4 {
+                if c == "\"" {
+                    HtmlContext(6, attribute, raw);
+                }
+                else if c == "'" {
+                    HtmlContext(7, attribute, raw);
+                }
+                else if space {
+                    self;
+                }
+                else if c == ">" {
+                    self.closed();
+                }
+                else {
+                    HtmlContext(5, attribute, raw);
+                }
+            }
+            case 5 {
+                if space {
+                    HtmlContext(9, "", raw);
+                }
+                else if c == ">" {
+                    self.closed();
+                }
+                else {
+                    self;
+                }
+            }
+            case 6 {
+                if c == "\"": HtmlContext(9, "", raw) else: self;
+            }
+            case 7 {
+                if c == "'": HtmlContext(9, "", raw) else: self;
+            }
+            case 8 {
+                // A comment or doctype runs to >.
+                if c == ">": HtmlContext(0, "", "") else: self;
+            }
+            case _ {
+                // Raw text of script or style, to its end tag.
+                let seen = attribute + c.lower();
+                let end = "</" + raw;
+                if seen.ends_with(end + ">") {
+                    HtmlContext(0, "", "");
+                }
+                else {
+                    let kept = if seen.length() > end.length() + 1 {
+                        seen.slice(seen.length() - end.length() - 1, seen.length());
+                    }
+                    else {
+                        seen;
+                    };
+                    HtmlContext(11, kept, raw);
+                }
+            }
+        }
+    }
+
+    // After the > of a tag: text, or raw text in script and style.
+    hidden closed() is HtmlContext {
+        if raw == "script" || raw == "style" {
+            HtmlContext(11, "", raw);
+        }
+        else {
+            HtmlContext(0, "", "");
+        }
+    }
+}
+
+// Where a value lands, or why it may not.
+object HtmlVerdict {
+    has place is HtmlPlace;
+    has reason is string;
+
+    // place, with reason when refused.
+    HtmlVerdict(:place, :reason);
+
+    // Where it lands.
+    place() is HtmlPlace {
+        place;
+    }
+
+    // Why it is refused.
+    reason() is string {
+        reason;
+    }
+}
+
+// Text escaped for HTML text and quoted attribute values.
+object HtmlEscaped {
+    has text is string;
+
+    // text to escape.
+    HtmlEscaped(text is string) {
+        self.text = text;
+    }
+
+    // & < > " ' as character references.
+    string() is string {
+        let buffer = TextBuffer();
+        for text.characters() -> character {
+            let c = character.string();
+            buffer.write(
+                if c == "&" {
+                    "&amp;";
+                }
+                else if c == "<" {
+                    "&lt;";
+                }
+                else if c == ">" {
+                    "&gt;";
+                }
+                else if c == "\"" {
+                    "&quot;";
+                }
+                else if c == "'" {
+                    "&#39;";
+                }
+                else {
+                    c;
+                }
+            );
+        }
+        buffer.string();
+    }
+}
+
+hidden object HtmlLetters {
+    HtmlLetters();
+
+    letter(c is string) is bool {
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ".contains(c) && c != "";
+    }
+}
+
+test "values land in text and quoted ordinary attributes only" {
+    let cases is @string = [
+        "<p>",
+        "<p class=\"",
+        "<p title='",
+        "<p class=",
+        "<p ",
+        "<a href=\"",
+        "<a onclick=\"",
+        "<div style=\"",
+        "<script>var x = ",
+        "<script>x</script><p>",
+        "<!-- ",
+        "<!-- x --><b>",
+        "<input value=\"a\" ",
+    ].map() -> text {
+        let verdict = HtmlContext().after(text).place();
+        match verdict.place() {
+            case HtmlPlace.text {
+                "text";
+            }
+            case HtmlPlace.attribute {
+                "attribute";
+            }
+            case HtmlPlace.refused {
+                "refused: " + verdict.reason();
+            }
+        }
+    };
+    test.is(cases, [
+        "text",
+        "attribute",
+        "attribute",
+        "refused: in an unquoted attribute value",
+        "refused: inside a tag",
+        "refused: the href attribute takes a URL or CSS, which this engine does not check",
+        "refused: an event attribute (onclick) runs script",
+        "refused: the style attribute takes a URL or CSS, which this engine does not check",
+        "refused: in <script>",
+        "text",
+        "refused: in a comment",
+        "text",
+        "refused: inside a tag",
+    ]);
+    test.is(
+        HtmlEscaped("<a href=\"x\">'&'</a>").string(),
+        "&lt;a href=&quot;x&quot;&gt;&#39;&amp;&#39;&lt;/a&gt;"
+    );
+}

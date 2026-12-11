@@ -1,0 +1,890 @@
+module templates/syntax;
+
+// Template text into compiled nodes, once.
+//
+// `[% … %]` is a directive and everything else is text; `[%-` and `-%]`
+// remove the whitespace and one line break before or after; `[%# … %]` is a
+// comment. Keywords are upper case: IF, ELSIF, ELSE, END, FOREACH … IN,
+// INCLUDE, WRAPPER, GET; anything else is an expression to show. Template
+// Toolkit directives this engine does not have (SET, BLOCK, MACRO, PROCESS,
+// CALL, PERL, EVAL, USE, …) are refused by name.
+
+import "json" take Json, ParsedJson;
+import "async/atomic" take Atomic;
+import "math/decimal" take Decimal;
+import "value" take TemplateFailure, TemplateLocation;
+import "html" take HtmlContext, HtmlPlace;
+import "engine" take TemplateExpression, TemplateNode, TemplateBody, TemplateLiteral,
+    TemplateLookup, TemplateOperation, TemplateText, TemplateOutput, TemplateBranch, TemplateIf,
+    TemplateForeach, TemplateArgument, TemplateInclude, TemplateLimits;
+
+// One template's source, compiled.
+object TemplateSource {
+    has name, text is string;
+    has html is bool;
+    has limits is TemplateLimits;
+    has names is @string;
+
+    // name's text; names are the templates INCLUDE and WRAPPER may name.
+    TemplateSource(
+        name is string,
+        text is string,
+        html is bool,
+        limits is TemplateLimits,
+        names is @string
+    ) {
+        self.name = name;
+        self.text = text;
+        self.html = html;
+        self.limits = limits;
+        self.names = names;
+    }
+
+    // The compiled body; TemplateFailure.syntax, unsafe or include when it
+    // cannot be.
+    body() is TemplateBody {
+        confirm text.length() <= limits::Bounds::source
+            else throw TemplateFailure.limit(
+                "source characters of " + name,
+                limits::Bounds::source,
+                name
+            );
+        let pieces = TemplatePieces(name: name, text: text).pieces();
+        let parser = TemplateParser(
+            name: name,
+            pieces: pieces,
+            html: html,
+            limits: limits,
+            names: names
+        );
+        TemplateBody(name, parser.whole());
+    }
+}
+
+// A piece of source: text, or a directive's tokens.
+hidden object TemplatePiece {
+    has directive is bool;
+    has text is string;
+    has tokens is @TemplateToken;
+    has location is TemplateLocation;
+
+    TemplatePiece(
+        directive is bool,
+        text is string,
+        tokens is @TemplateToken,
+        location is TemplateLocation
+    ) {
+        self.directive = directive;
+        self.text = text;
+        self.tokens = tokens;
+        self.location = location;
+    }
+
+    directive() is bool {
+        directive;
+    }
+
+    text() is string {
+        text;
+    }
+
+    tokens() is @TemplateToken {
+        tokens;
+    }
+
+    location() is TemplateLocation {
+        location;
+    }
+}
+
+// A token of a directive: a word (a keyword or a dotted name), a string, a
+// number or an operator.
+hidden object TemplateToken {
+    has kind, text is string;
+    has column is int;
+
+    TemplateToken(kind is string, text is string, column is int) {
+        self.kind = kind;
+        self.text = text;
+        self.column = column;
+    }
+
+    kind() is string {
+        kind;
+    }
+
+    text() is string {
+        text;
+    }
+
+    column() is int {
+        column;
+    }
+}
+
+// The source cut into text and directives, with chomping applied.
+hidden object TemplatePieces {
+    has name, text is string;
+
+    TemplatePieces(:name, :text);
+
+    pieces() is @TemplatePiece {
+        let parts = text.split("[%");
+        let empty is @TemplatePiece = [];
+        let found = Atomic(empty);
+        let line = Atomic(1);
+        let column = Atomic(1);
+        let chomp_next = Atomic(false);
+        let pending = Atomic(parts[0]);
+        for 1..parts.size() -> index {
+            let part = parts[index];
+            let close = part.find("%]") else -1;
+            confirm close >= 0
+                else throw TemplateFailure.syntax(
+                    TemplateLocation(name, line.value(), column.value()).text(),
+                    "[% without %]"
+                );
+            let raw = part.slice(0, close);
+            let chomp_before = raw.starts_with("-");
+            let chomp_after = raw.ends_with("-") && raw.length() > 1;
+            let inner = raw.slice(
+                if chomp_before: 1 else: 0,
+                raw.length() - (if chomp_after: 1 else: 0)
+            );
+            let previous = pending.value();
+            let before = TemplateChomp(if chomp_next.value(): previous else: previous).start(
+                chomp_next.value()
+            );
+            let kept = if chomp_before: TemplateChomp(before).end() else: before;
+            // Where the directive starts, counted on the unchomped text.
+            let start_line = line.value() + TemplateCount(previous).lines();
+            let start_column = TemplateCount(previous).column(column.value());
+            found.replace(
+                found.value() + [
+                    TemplatePiece(
+                        false,
+                        kept,
+                        [],
+                        TemplateLocation(name, line.value(), column.value())
+                    )
+                ]
+            );
+            let location = TemplateLocation(name, start_line, start_column);
+            if !inner.trim().starts_with("#") {
+                let tokens = TemplateTokens(text: inner, location: location).tokens();
+                found.replace(found.value() + [TemplatePiece(true, "", tokens, location)]);
+            }
+            let after = part.slice(close + 2, part.length());
+            let consumed = "[%" + part.slice(0, close + 2);
+            line.replace(start_line + TemplateCount(consumed).lines());
+            column.replace(TemplateCount(consumed).column(start_column));
+            pending.replace(after);
+            chomp_next.replace(chomp_after);
+        }
+        let tail = TemplateChomp(pending.value()).start(chomp_next.value());
+        found.value() + [
+            TemplatePiece(false, tail, [], TemplateLocation(name, line.value(), column.value()))
+        ];
+    }
+}
+
+// Whitespace and one line break removed at a text's start or end.
+hidden object TemplateChomp {
+    has text is string;
+
+    TemplateChomp(text is string) {
+        self.text = text;
+    }
+
+    start(chomp is bool) is string {
+        if !chomp {
+            return text;
+        }
+        let trimmed = text.trim_start();
+        let removed = text.slice(0, text.length() - trimmed.length());
+        let line_break = removed.find("\n") else -1;
+        if line_break < 0 {
+            trimmed;
+        }
+        else {
+            text.slice(line_break + 1, text.length());
+        }
+    }
+
+    end() is string {
+        let trimmed = text.trim_end();
+        let removed = text.slice(trimmed.length(), text.length());
+        let line_break = removed.find_last("\n") else -1;
+        if line_break < 0 {
+            trimmed;
+        }
+        else {
+            text.slice(0, trimmed.length() + line_break);
+        }
+    }
+}
+
+hidden object TemplateCount {
+    has text is string;
+
+    TemplateCount(text is string) {
+        self.text = text;
+    }
+
+    lines() is int {
+        text.split("\n").size() - 1;
+    }
+
+    column(start is int) is int {
+        let lines = text.split("\n");
+        if lines.size() == 1 {
+            start + text.length();
+        }
+        else {
+            lines[lines.size() - 1].length() + 1;
+        }
+    }
+}
+
+// A directive's text as tokens.
+hidden object TemplateTokens {
+    has text is string;
+    has location is TemplateLocation;
+
+    TemplateTokens(:text, :location);
+
+    tokens() is @TemplateToken {
+        let characters is @string = text.characters().map() -> character {
+            character.string();
+        };
+        let at = Atomic(0);
+        let empty is @TemplateToken = [];
+        let found = Atomic(empty);
+        loop {
+            let here = at.value();
+            last if here >= characters.size();
+            let c = characters[here];
+            if c == " " || c == "\t" || c == "\n" || c == "\r" {
+                at.replace(here + 1);
+            }
+            else if c == "'" || c == "\"" {
+                let end = self.string_end(characters, here);
+                let body = (here + 1..end).map() -> index {
+                    characters[index];
+                }.join("");
+                found.replace(
+                    found.value() + [
+                        TemplateToken("string", TemplateUnescaped(body, c).text(), here)
+                    ]
+                );
+                at.replace(end + 1);
+            }
+            else if "0123456789".contains(c) {
+                let end = self.run(characters, here, "0123456789.");
+                found.replace(
+                    found.value() + [
+                        TemplateToken("number", self.joined(characters, here, end), here)
+                    ]
+                );
+                at.replace(end);
+            }
+            else if self.word_start(c) {
+                let end = self.run(
+                    characters,
+                    here,
+                    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_."
+                );
+                let word = self.joined(characters, here, end);
+                confirm !word.ends_with(".") && !word.contains("..")
+                    else throw TemplateFailure.syntax(self.at(here), "bad name " + word);
+                found.replace(found.value() + [TemplateToken("word", word, here)]);
+                at.replace(end);
+            }
+            else {
+                let pair = if here + 1 < characters.size(): c + characters[here + 1] else: c;
+                let operator = if ["==", "!=", "<=", ">="].contains(pair) {
+                    pair;
+                }
+                else if ["<", ">", "=", "|", "(", ")", ",", "!"].contains(c) {
+                    c;
+                }
+                else {
+                    throw TemplateFailure.syntax(self.at(here), "unexpected " + c);
+                };
+                found.replace(found.value() + [TemplateToken("operator", operator, here)]);
+                at.replace(here + operator.length());
+            }
+        }
+        found.value();
+    }
+
+    hidden at(offset is int) is string {
+        location.shifted(2 + offset).text();
+    }
+
+    hidden word_start(c is string) is bool {
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_".contains(c);
+    }
+
+    hidden run(characters is @string, from is int, allowed is string) is int {
+        let at = Atomic(from);
+        loop {
+            last if at.value() >= characters.size() || !allowed.contains(characters[at.value()]);
+            at.replace(at.value() + 1);
+        }
+        at.value();
+    }
+
+    hidden joined(characters is @string, from is int, to is int) is string {
+        (from..to).map() -> index {
+            characters[index];
+        }.join("");
+    }
+
+    hidden string_end(characters is @string, from is int) is int {
+        let quote = characters[from];
+        let at = Atomic(from + 1);
+        loop {
+            confirm at.value() < characters.size()
+                else throw TemplateFailure.syntax(self.at(from), "unterminated string");
+            let c = characters[at.value()];
+            if c == "\\" {
+                at.replace(at.value() + 2);
+            }
+            else if c == quote {
+                return at.value();
+            }
+            else {
+                at.replace(at.value() + 1);
+            }
+        }
+    }
+}
+
+hidden object TemplateUnescaped {
+    has body, quote is string;
+
+    TemplateUnescaped(body is string, quote is string) {
+        self.body = body;
+        self.quote = quote;
+    }
+
+    text() is string {
+        body.replace("\\\\", "\u{0}").replace("\\" + quote, quote).replace("\\n", "\n").replace(
+            "\\t",
+            "\t"
+        )
+            .replace("\u{0}", "\\");
+    }
+}
+
+// The parser: pieces into nodes, tracking HTML context in source order.
+hidden object TemplateParser {
+    has name is string;
+    has pieces is @TemplatePiece;
+    has html is bool;
+    has limits is TemplateLimits;
+    has names is @string;
+    has at is Atomic<int>;
+    has context is Atomic<HtmlContext>;
+
+    TemplateParser(
+        name is string,
+        pieces is @TemplatePiece,
+        html is bool,
+        limits is TemplateLimits,
+        names is @string
+    ) {
+        self.name = name;
+        self.pieces = pieces;
+        self.html = html;
+        self.limits = limits;
+        self.names = names;
+        at = Atomic(0);
+        context = Atomic(HtmlContext());
+    }
+
+    // Every node of the template.
+    whole() is @TemplateNode {
+        let block = self.block(0);
+        confirm block.end() == ""
+            else throw TemplateFailure.syntax(
+                block.location().text(),
+                block.end() + " without a block to close"
+            );
+        block.nodes();
+    }
+
+    // Nodes until END, ELSIF or ELSE (returned with the directive), or the end.
+    hidden block(depth is int) is TemplateBlock {
+        confirm depth <= limits::Bounds::nesting
+            else throw TemplateFailure.limit("nesting in " + name, limits::Bounds::nesting, name);
+        let empty is @TemplateNode = [];
+        let nodes = Atomic(empty);
+        loop {
+            let here = at.value();
+            if here >= pieces.size() {
+                return TemplateBlock(
+                    nodes: nodes.value(),
+                    end: "",
+                    tokens: [],
+                    location: TemplateLocation(name, 0, 0)
+                );
+            }
+            let piece = pieces[here];
+            at.replace(here + 1);
+            if !piece.directive() {
+                if piece.text() != "" {
+                    context.replace(context.value().after(piece.text()));
+                    let text is @TemplateNode = [TemplateText(piece.text())];
+                    nodes.replace(nodes.value() + text);
+                }
+            }
+            else {
+                let tokens = piece.tokens();
+                confirm tokens.size() > 0
+                    else throw TemplateFailure.syntax(piece.location().text(), "empty directive");
+                let word = tokens[0].text();
+                if tokens[0].kind() == "word" && ["END", "ELSIF", "ELSE"].contains(word) {
+                    return TemplateBlock(
+                        nodes: nodes.value(),
+                        end: word,
+                        tokens: tokens,
+                        location: piece.location()
+                    );
+                }
+                let made is @TemplateNode = [self.directive(piece, depth)];
+                nodes.replace(nodes.value() + made);
+            }
+        }
+    }
+
+    hidden directive(piece is TemplatePiece, depth is int) is TemplateNode {
+        let tokens = piece.tokens();
+        let location = piece.location();
+        let word = if tokens[0].kind() == "word": tokens[0].text() else: "";
+        if word == "IF" {
+            return self.condition(tokens, location, depth);
+        }
+        if word == "FOREACH" {
+            confirm tokens.size() >= 4
+                && tokens[1].kind() == "word"
+                && !tokens[1].text().contains(".")
+                && tokens[2].text() == "IN"
+                else throw TemplateFailure.syntax(
+                    location.text(),
+                    "FOREACH needs: FOREACH item IN list"
+                );
+            let list = TemplateExpressionParser(
+                tokens: tokens.slice(3, tokens.size()),
+                location: location
+            ).whole();
+            let body = self.block(depth + 1);
+            confirm body.end() == "END"
+                else throw TemplateFailure.syntax(location.text(), "FOREACH without END");
+            return TemplateForeach(
+                name: tokens[1].text(),
+                list: list,
+                body: body.nodes(),
+                location: location
+            );
+        }
+        if word == "INCLUDE" || word == "WRAPPER" {
+            confirm tokens.size() >= 2
+                && (tokens[1].kind() == "word" || tokens[1].kind() == "string")
+                else throw TemplateFailure.syntax(location.text(), word + " needs a template name");
+            let target = tokens[1].text();
+            confirm names.contains(target)
+                else throw TemplateFailure.include(
+                    location.text(),
+                    "no template named " + target,
+                    name
+                );
+            self.text_only(location, word);
+            let arguments = TemplateArguments(
+                tokens: tokens.slice(2, tokens.size()),
+                location: location
+            ).arguments();
+            if word == "INCLUDE" {
+                return TemplateInclude(
+                    name: target,
+                    arguments: arguments,
+                    body: [],
+                    wrapper: false,
+                    location: location
+                );
+            }
+            let body = self.block(depth + 1);
+            confirm body.end() == "END"
+                else throw TemplateFailure.syntax(location.text(), "WRAPPER without END");
+            self.text_only(location, "the end of WRAPPER");
+            return TemplateInclude(
+                name: target,
+                arguments: arguments,
+                body: body.nodes(),
+                wrapper: true,
+                location: location
+            );
+        }
+        let unsupported = [
+            "SET",
+            "CALL",
+            "DEFAULT",
+            "INSERT",
+            "PROCESS",
+            "BLOCK",
+            "MACRO",
+            "FILTER",
+            "USE",
+            "PERL",
+            "RAWPERL",
+            "EVAL",
+            "TRY",
+            "CATCH",
+            "FINAL",
+            "THROW",
+            "WHILE",
+            "SWITCH",
+            "CASE",
+            "NEXT",
+            "LAST",
+            "RETURN",
+            "STOP",
+            "CLEAR",
+            "META",
+            "TAGS",
+            "UNLESS",
+            "VIEW",
+            "DEBUG",
+            "IN"
+        ];
+        confirm !unsupported.contains(word)
+            else throw TemplateFailure.syntax(
+                location.text(),
+                word + " is not supported by this engine"
+            );
+        let shown = if word == "GET": tokens.slice(1, tokens.size()) else: tokens;
+        let expression = TemplateExpressionParser(tokens: shown, location: location).whole();
+        let place = if html {
+            let verdict = context.value().place();
+            confirm verdict.place() != HtmlPlace.refused
+                else throw TemplateFailure.unsafe(location.text(), "a value " + verdict.reason());
+            verdict.place();
+        }
+        else {
+            HtmlPlace.text;
+        };
+        TemplateOutput(expression: expression, place: place, location: location);
+    }
+
+    hidden condition(
+        tokens is @TemplateToken,
+        location is TemplateLocation,
+        depth is int
+    ) is TemplateNode {
+        let empty is @TemplateBranch = [];
+        let branches = Atomic(empty);
+        let current = Atomic(tokens);
+        let place = Atomic(location);
+        loop {
+            let head = current.value();
+            let condition is @TemplateExpression = if head[0].text() == "ELSE" {
+                confirm head.size() == 1
+                    else throw TemplateFailure.syntax(
+                        place.value().text(),
+                        "ELSE takes no condition"
+                    );
+                [];
+            }
+            else {
+                confirm head.size() > 1
+                    else throw TemplateFailure.syntax(
+                        place.value().text(),
+                        head[0].text() + " needs a condition"
+                    );
+                [
+                    TemplateExpressionParser(
+                        tokens: head.slice(1, head.size()),
+                        location: place.value()
+                    ).whole()
+                ];
+            };
+            let body = self.block(depth + 1);
+            branches.replace(
+                branches.value() + [TemplateBranch(condition: condition, body: body.nodes())]
+            );
+            if body.end() == "END" {
+                return TemplateIf(branches: branches.value(), location: location);
+            }
+            confirm body.end() != ""
+                else throw TemplateFailure.syntax(location.text(), "IF without END");
+            confirm head[0].text() != "ELSE"
+                else throw TemplateFailure.syntax(
+                    body.location().text(),
+                    body.end() + " after ELSE"
+                );
+            current.replace(body.tokens());
+            place.replace(body.location());
+        }
+    }
+
+    hidden text_only(location is TemplateLocation, what is string) is void {
+        if html {
+            let verdict = context.value().place();
+            confirm verdict.place() == HtmlPlace.text
+                else throw TemplateFailure.unsafe(
+                    location.text(),
+                    what + " must stand in text, not " + verdict.reason()
+                );
+        }
+    }
+}
+
+hidden object TemplateBlock {
+    has nodes is @TemplateNode;
+    has end is string;
+    has tokens is @TemplateToken;
+    has location is TemplateLocation;
+
+    TemplateBlock(:nodes, :end, :tokens, :location);
+
+    nodes() is @TemplateNode {
+        nodes;
+    }
+
+    end() is string {
+        end;
+    }
+
+    tokens() is @TemplateToken {
+        tokens;
+    }
+
+    location() is TemplateLocation {
+        location;
+    }
+}
+
+// `name = expression` pairs, separated by spaces or commas.
+hidden object TemplateArguments {
+    has tokens is @TemplateToken;
+    has location is TemplateLocation;
+
+    TemplateArguments(:tokens, :location);
+
+    arguments() is @TemplateArgument {
+        let rest = tokens.filter() -> token {
+            token.text() != "," || token.kind() != "operator";
+        };
+        let at = Atomic(0);
+        let empty is @TemplateArgument = [];
+        let found = Atomic(empty);
+        loop {
+            let here = at.value();
+            last if here >= rest.size();
+            confirm rest[here].kind() == "word"
+                && !rest[here].text().contains(".")
+                && here + 1 < rest.size()
+                && rest[here + 1].text() == "="
+                else throw TemplateFailure.syntax(
+                    location.text(),
+                    "an argument needs: name = value"
+                );
+            let parser = TemplateExpressionParser(
+                tokens: rest.slice(here + 2, rest.size()),
+                location: location
+            );
+            let expression = parser.filtered_prefix();
+            found.replace(
+                found.value() + [TemplateArgument(name: rest[here].text(), expression: expression)]
+            );
+            at.replace(here + 2 + parser.used());
+        }
+        found.value();
+    }
+}
+
+// An expression from tokens: or, and, not, comparisons, filters, literals and
+// names, with parentheses.
+hidden object TemplateExpressionParser {
+    has tokens is @TemplateToken;
+    has location is TemplateLocation;
+    has at is Atomic<int>;
+
+    TemplateExpressionParser(tokens is @TemplateToken, location is TemplateLocation) {
+        self.tokens = tokens;
+        self.location = location;
+        at = Atomic(0);
+    }
+
+    // The whole token list as one expression.
+    whole() is TemplateExpression {
+        confirm tokens.size() > 0
+            else throw TemplateFailure.syntax(location.text(), "an expression is missing");
+        let expression = self.or_expression();
+        confirm at.value() == tokens.size()
+            else throw TemplateFailure.syntax(
+                location.text(),
+                "unexpected " + tokens[at.value()].text()
+            );
+        expression;
+    }
+
+    // One filtered value from the start (an argument's value); used() says
+    // how many tokens it took.
+    filtered_prefix() is TemplateExpression {
+        confirm tokens.size() > 0
+            else throw TemplateFailure.syntax(location.text(), "an argument value is missing");
+        self.filtered();
+    }
+
+    used() is int {
+        at.value();
+    }
+
+    hidden peek() is string {
+        if at.value() < tokens.size(): tokens[at.value()].text() else: "";
+    }
+
+    hidden take() is TemplateToken {
+        confirm at.value() < tokens.size()
+            else throw TemplateFailure.syntax(location.text(), "the expression ends too soon");
+        let token = tokens[at.value()];
+        at.replace(at.value() + 1);
+        token;
+    }
+
+    hidden or_expression() is TemplateExpression {
+        let left = Atomic(self.and_expression());
+        loop {
+            last if !["OR", "or"].contains(self.peek());
+            self.take();
+            left.replace(
+                TemplateOperation(
+                    operator: "or",
+                    operands: [left.value(), self.and_expression()],
+                    location: location
+                )
+            );
+        }
+        left.value();
+    }
+
+    hidden and_expression() is TemplateExpression {
+        let left = Atomic(self.not_expression());
+        loop {
+            last if !["AND", "and"].contains(self.peek());
+            self.take();
+            left.replace(
+                TemplateOperation(
+                    operator: "and",
+                    operands: [left.value(), self.not_expression()],
+                    location: location
+                )
+            );
+        }
+        left.value();
+    }
+
+    hidden not_expression() is TemplateExpression {
+        if ["NOT", "not", "!"].contains(self.peek()) {
+            self.take();
+            return TemplateOperation(
+                operator: "not",
+                operands: [self.not_expression()],
+                location: location
+            );
+        }
+        self.comparison();
+    }
+
+    hidden comparison() is TemplateExpression {
+        let left = self.filtered();
+        let operator = self.peek();
+        if ["==", "!=", "<", "<=", ">", ">="].contains(operator) {
+            self.take();
+            return TemplateOperation(
+                operator: operator,
+                operands: [left, self.filtered()],
+                location: location
+            );
+        }
+        left;
+    }
+
+    hidden filtered() is TemplateExpression {
+        let value = Atomic(self.primary());
+        loop {
+            last if self.peek() != "|";
+            self.take();
+            let filter = self.take();
+            confirm filter.kind() == "word"
+                && ["upper", "lower", "trim", "default"].contains(filter.text())
+                else throw TemplateFailure.syntax(
+                    location.text(),
+                    "unknown filter " + filter.text() + " (upper, lower, trim, default)"
+                );
+            if filter.text() == "default" {
+                confirm self.peek() == "("
+                    else throw TemplateFailure.syntax(location.text(), "default needs (value)");
+                self.take();
+                let fallback = self.or_expression();
+                confirm self.take().text() == ")"
+                    else throw TemplateFailure.syntax(location.text(), "default(value) needs )");
+                value.replace(
+                    TemplateOperation(
+                        operator: "|default",
+                        operands: [value.value(), fallback],
+                        location: location
+                    )
+                );
+            }
+            else {
+                value.replace(
+                    TemplateOperation(
+                        operator: "|" + filter.text(),
+                        operands: [value.value()],
+                        location: location
+                    )
+                );
+            }
+        }
+        value.value();
+    }
+
+    hidden primary() is TemplateExpression {
+        let token = self.take();
+        if token.text() == "(" && token.kind() == "operator" {
+            let inner = self.or_expression();
+            confirm self.take().text() == ")"
+                else throw TemplateFailure.syntax(location.text(), "( without )");
+            return inner;
+        }
+        if token.kind() == "string" {
+            return TemplateLiteral(Json(token.text()));
+        }
+        if token.kind() == "number" {
+            if !token.text().contains(".") {
+                return TemplateLiteral(ParsedJson(token.text()).root());
+            }
+            return TemplateLiteral(Json(Decimal(token.text())));
+        }
+        confirm token.kind() == "word"
+            else throw TemplateFailure.syntax(location.text(), "unexpected " + token.text());
+        if token.text() == "true" {
+            return TemplateLiteral(Json(true));
+        }
+        if token.text() == "false" {
+            return TemplateLiteral(Json(false));
+        }
+        if token.text() == "null" {
+            return TemplateLiteral(ParsedJson("null").root());
+        }
+        confirm token.text() != token.text().upper() || token.text().length() == 1
+            else throw TemplateFailure.syntax(
+                location.text(),
+                token.text() + " is not supported by this engine"
+            );
+        TemplateLookup(token.text().split("."));
+    }
+}

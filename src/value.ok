@@ -1,0 +1,282 @@
+module templates/value;
+
+// What templates compute with: JSON values from the data, text, numbers and
+// booleans from literals and comparisons, and markup that only the engine
+// makes (an INCLUDE's or a WRAPPER's rendered HTML).
+
+import "json" take Json, JsonKind;
+import "compare" take Order;
+
+// Where in which template something is.
+object TemplateLocation {
+    has name is string;
+    has line, column is int;
+
+    // line and column (from 1) of template name.
+    TemplateLocation(name is string, line is int, column is int) {
+        self.name = name;
+        self.line = line;
+        self.column = column;
+    }
+
+    // The same place offset columns to the right.
+    shifted(offset is int) is TemplateLocation {
+        TemplateLocation(name, line, column + offset);
+    }
+
+    // `page:3:14`.
+    text() is string {
+        name + ":" + line.string() + ":" + column.string();
+    }
+}
+
+// Why a template did not compile or render: what, where, and the includes
+// that led there (`page > order_list > item`).
+enum TemplateFailure is Error = (
+    // The template text is not valid: an unknown directive, a bad expression,
+    // an END too many or too few.
+    syntax(location is string, message is string),
+    // A value the template asked for is not in the data.
+    missing(location is string, path is string, trace is string),
+    // A value of the wrong kind: a condition that is not true or false, a
+    // comparison of a number with text, a loop over something not a list.
+    wrong_kind(location is string, message is string, trace is string),
+    // An INCLUDE or WRAPPER of a name the library does not have, or a cycle.
+    include(location is string, message is string, trace is string),
+    // A value placed where HTML mode cannot escape it safely.
+    unsafe(location is string, message is string),
+    // A configured bound was exceeded.
+    limit(what is string, bound is int, trace is string)
+);
+
+// What a value is.
+enum TemplateValueKind = (
+    // Nothing at the path asked for.
+    missing,
+    // A JSON value of the data or a literal.
+    json,
+    // HTML the engine rendered.
+    markup
+);
+
+// One value.
+object TemplateValue {
+    has kind is TemplateValueKind;
+    has json is Json;
+    has markup is string;
+    has path is string;
+
+    // A value of the data or of a literal.
+    TemplateValue(json is Json) {
+        kind = TemplateValueKind.json;
+        self.json = json;
+        markup = "";
+        path = "";
+    }
+
+    // Rendered HTML the engine made; never made from data.
+    TemplateValue(markup is string, made is bool) {
+        confirm made else throw TemplateFailure.unsafe("", "markup is made by the engine only");
+        kind = TemplateValueKind.markup;
+        json = Json("");
+        self.markup = markup;
+        path = "";
+    }
+
+    // Nothing at path.
+    TemplateValue(missing is string) {
+        kind = TemplateValueKind.missing;
+        json = Json("");
+        markup = "";
+        path = missing;
+    }
+
+    // What callers read of it.
+    cap Spec {
+        // Its kind.
+        kind is TemplateValueKind {
+            kind;
+        }
+
+        // For a missing value, the path that was asked for.
+        path is string {
+            path;
+        }
+    }
+
+    // The JSON value; for markup, its text.
+    json() is Json {
+        json;
+    }
+
+    // The engine-made markup.
+    markup() is string {
+        markup;
+    }
+
+    // Whether it is missing, null or an empty string, list or object: what
+    // `default` replaces.
+    empty() is bool {
+        if kind == TemplateValueKind.missing {
+            return true;
+        }
+        if kind == TemplateValueKind.markup {
+            return markup == "";
+        }
+        match json.kind() {
+            case JsonKind.null_value {
+                true;
+            }
+            case JsonKind.string_value {
+                json.text() == "";
+            }
+            case JsonKind.array_value {
+                json.size() == 0;
+            }
+            case JsonKind.object_value {
+                json.size() == 0;
+            }
+            case _ {
+                false;
+            }
+        }
+    }
+
+    // The text it shows as, or "" with a reason when it cannot be shown.
+    shown() is TemplateShown {
+        if kind == TemplateValueKind.markup {
+            return TemplateShown(text: markup, reason: "");
+        }
+        match json.kind() {
+            case JsonKind.string_value {
+                TemplateShown(text: json.text(), reason: "");
+            }
+            case JsonKind.number_value {
+                TemplateShown(text: json.string(), reason: "");
+            }
+            case JsonKind.boolean_value {
+                TemplateShown(text: if json.boolean(): "true" else: "false", reason: "");
+            }
+            case JsonKind.null_value {
+                TemplateShown(text: "", reason: "null cannot be shown; use | default");
+            }
+            case JsonKind.array_value {
+                TemplateShown(text: "", reason: "a list cannot be shown");
+            }
+            case JsonKind.object_value {
+                TemplateShown(text: "", reason: "an object cannot be shown");
+            }
+        }
+    }
+
+    // Equal: the same kind and the same value; "" when comparable, else why not.
+    equal(other is TemplateValue) is TemplateComparison {
+        let left = json.kind();
+        let right = other.json().kind();
+        if self.plain() && (other::Spec::kind == TemplateValueKind.json) && left == right {
+            let same = match left {
+                case JsonKind.string_value {
+                    json.text() == other.json().text();
+                }
+                case JsonKind.number_value {
+                    json.number().order(other.json().number()) == Order.equal;
+                }
+                case JsonKind.boolean_value {
+                    json.boolean() == other.json().boolean();
+                }
+                case _ {
+                    true;
+                }
+            };
+            return TemplateComparison(order: if same: 0 else: 1, reason: "");
+        }
+        TemplateComparison(
+            order: 1,
+            reason: "only two strings, two numbers, two booleans or two nulls compare"
+        )
+    }
+
+    // Ordered: numbers by value, strings by code points.
+    ordered(other is TemplateValue) is TemplateComparison {
+        let left = json.kind();
+        let right = other.json().kind();
+        if self.plain()
+            && (other::Spec::kind == TemplateValueKind.json)
+            && left == right
+            && left == JsonKind.number_value {
+            let order = json.number().order(other.json().number());
+            return TemplateComparison(order: TemplateOrder(order).sign(), reason: "");
+        }
+        if self.plain()
+            && (other::Spec::kind == TemplateValueKind.json)
+            && left == right
+            && left == JsonKind.string_value {
+            let order = json.text().order(other.json().text());
+            return TemplateComparison(order: TemplateOrder(order).sign(), reason: "");
+        }
+        TemplateComparison(order: 0, reason: "only two numbers or two strings are ordered")
+    }
+
+    hidden plain() is bool {
+        kind == TemplateValueKind.json;
+    }
+}
+
+// A value's text, or why it has none.
+object TemplateShown {
+    has text, reason is string;
+
+    // text, or reason when it cannot be shown.
+    TemplateShown(:text, :reason);
+
+    // The text.
+    text() is string {
+        text;
+    }
+
+    // Why it cannot be shown; "" when it can.
+    reason() is string {
+        reason;
+    }
+}
+
+// The outcome of comparing two values: -1, 0, 1, or why they do not compare.
+object TemplateComparison {
+    has order is int;
+    has reason is string;
+
+    // order, or reason when the values do not compare.
+    TemplateComparison(:order, :reason);
+
+    // -1, 0 or 1.
+    order() is int {
+        order;
+    }
+
+    // Why they do not compare; "" when they do.
+    reason() is string {
+        reason;
+    }
+}
+
+hidden object TemplateOrder {
+    has order is Order;
+
+    TemplateOrder(order is Order) {
+        self.order = order;
+    }
+
+    sign() is int {
+        match order {
+            case Order.less {
+                -1;
+            }
+            case Order.equal {
+                0;
+            }
+            case Order.greater {
+                1;
+            }
+        }
+    }
+}

@@ -1,0 +1,19 @@
+<!doctype html>
+<title>Orders</title>
+<main>
+<ul>
+<li class="order">17: Ada &lt;ada@example.com&gt;, 12.50 EUR</li>
+<li class="order">18: Bob &amp; Co, 3.00 EUR</li>
+</ul></main>
+----
+<!doctype html>
+<title>Orders</title>
+<main>
+<p>No orders yet.</p></main>
+----
+Hello Ada <ada@example.com>,
+
+Your order 17:
+  1. TEA x2
+  2. CUPS x1
+Total: 12.50 EUR
