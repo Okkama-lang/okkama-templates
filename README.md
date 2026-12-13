@@ -5,7 +5,7 @@ HTML pages, email and reports, compiled once and rendered with read-only JSON da
 It borrows Template Toolkit's syntax and composition (`INCLUDE`, `WRAPPER`, `FOREACH`), not its semantics: it is not
 a drop-in replacement, and the differences are listed below.
 
-```okkama
+```typescript
 let pages = TemplateLibrary(
     sources: [
         "layout": "<main>[% content %]</main>",
