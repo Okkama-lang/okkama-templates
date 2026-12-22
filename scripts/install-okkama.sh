@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Installs a released Okkama toolchain (okkama, blade, sparrow) into PREFIX
 # after checking the archive against the release's .sha256 file.
-#     scripts/install-okkama.sh 0.7.5 linux-x86_64 "$HOME/okkama-0.7.5"
+#     scripts/install-okkama.sh 0.12.1 linux-x86_64 "$HOME/okkama-0.12.1"
 set -euo pipefail
-version="${1:?version, e.g. 0.7.5}"
+version="${1:?version, e.g. 0.12.1}"
 platform="${2:?platform: linux-x86_64 or macos-aarch64}"
 prefix="${3:?install prefix}"
 name="okkama-$version-$platform.tar.gz"

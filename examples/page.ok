@@ -1,0 +1,121 @@
+module page;
+
+// A complete in-process HTTP example. Application service fixtures stand in
+// for the application's authorized reads; no socket or external service runs.
+import "pkg/templates/src/views" take Views;
+import "representation" take Field, Record, Rows;
+import "http/message" take Responding;
+import "web/request" take WebRequest;
+import "web/routing" take WebRoutes, Get;
+import "web/testing" take WebTestClient;
+import "io/stdout" take Stdout;
+
+hidden object Order {
+    has number is int;
+    has title is string;
+
+    Order(number is int, title is string) {
+        self.number = number;
+        self.title = title;
+    }
+
+    cap Details {
+        number is int {
+            number;
+        }
+
+        title is string {
+            title;
+        }
+    }
+}
+
+hidden object Profile {
+    has name is string;
+
+    Profile(name is string) {
+        self.name = name;
+    }
+
+    cap Public {
+        name is string {
+            name;
+        }
+    }
+}
+
+hidden object OrdersService {
+    OrdersService();
+
+    async list(user is int) is @Order {
+        [Order(user * 100 + 1, "Tea & coffee"), Order(user * 100 + 2, "Notebook")];
+    }
+}
+
+hidden object ProfilesService {
+    ProfilesService();
+
+    async get(user is int) is Profile {
+        Profile(if user == 7: "Ada & Bob" else: "Lin");
+    }
+}
+
+hidden object CampaignService {
+    CampaignService();
+
+    async placement(user is int) is string {
+        "campaign-" + user.string();
+    }
+}
+
+hidden object OrdersController {
+    has views is Views;
+    has orders is OrdersService;
+    has profiles is ProfilesService;
+    has campaigns is CampaignService;
+
+    OrdersController(
+        views is Views,
+        orders is OrdersService,
+        profiles is ProfilesService,
+        campaigns is CampaignService
+    ) {
+        self.views = views;
+        self.orders = orders;
+        self.profiles = profiles;
+        self.campaigns = campaigns;
+    }
+
+    async index(request is WebRequest) is Responding {
+        let user = request.path().int("user");
+        let orders = await self.orders.list(user);
+        let profile = await profiles.get(user);
+        let campaign_id = await campaigns.placement(user);
+        views.render(
+            "orders",
+            Field("orders", Rows(orders, (order is Order) is @Field {
+                [Field("number", order::Details::number), Field("title", order::Details::title)];
+            })),
+            Field("profile", Record(Field("name", profile::Public::name))),
+            Field("campaign_id", campaign_id)
+        );
+    }
+}
+
+async main() is int {
+    let views = Views(html: [
+        "layout": "<main>[% content %]</main>",
+        "orders": "[% WRAPPER layout %]<h1>[% profile.name %]</h1><ul>[% FOREACH order IN orders %]" +
+            "<li>#[% order.number %]: [% order.title %]</li>[% END %]</ul>" +
+            "<aside data-campaign-id=\"[% campaign_id %]\">Campaign</aside>[% END %]"
+    ]);
+    let controller = OrdersController(views, OrdersService(), ProfilesService(), CampaignService());
+    let client = WebTestClient(WebRoutes(Get("/users/:user/orders", controller.index)));
+    let response = await client.get("/users/7/orders");
+    Stdout().writeln(response::Head::code.string());
+    Stdout().writeln(response::Head::headers.text("Content-Type"));
+    Stdout().writeln(await response.text());
+    let second = await client.get("/users/8/orders");
+    Stdout().writeln(await second.text());
+    0;
+}

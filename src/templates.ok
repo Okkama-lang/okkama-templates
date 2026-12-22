@@ -1,7 +1,7 @@
 module templates;
 
 // Templates in the style of Template Toolkit 2 for HTML pages, email and
-// reports: compiled once, rendered with read-only JSON data, composed only
+// reports: compiled once, rendered with behavioral representations or existing JSON, composed only
 // from a library of named templates.
 //
 //     let library = TemplateLibrary(
@@ -15,13 +15,21 @@ module templates;
 //     library.render(name: "orders", data: ParsedJson(text).root());
 //
 // The library is the only place templates come from: there is no file, no
-// network, no call into application objects, no plugin and no code. Every
+// network, no arbitrary method dispatch, plugin or template code execution. Only explicit
+// Representation capabilities are invoked when data is requested. Every
 // template is compiled when compiled() is called, so a syntax error, an
 // unknown INCLUDE and an unsafe HTML position surface before any render.
 // See the README for the syntax and how it differs from Template Toolkit.
 
 import "json" take Json, ParsedJson;
-import "value" take TemplateFailure;
+import "representation" take Representation, Receiver, Fields, FieldReceiver, Record, Field, Rows,
+    Sequence;
+import "async/atomic" take Atomic;
+import "math/decimal" take Decimal;
+import "representation/checked" take CheckedRepresentation, InvalidRepresentation;
+import "representation/json" take JsonRepresentation;
+import "data" take TemplateData, TemplateDataBudget;
+import "failure" take TemplateFailure;
 import "engine" take TemplateLimits, TemplateBody, TemplateRun, TemplateScope;
 import "syntax" take TemplateSource;
 
@@ -82,13 +90,28 @@ object CompiledTemplates {
         self.limits = limits;
     }
 
-    // The output of the template called name over data; TemplateFailure
-    // with the template, line, column and include trace when it fails.
+    // Compatibility: an existing Json is adapted without a string round trip.
     render(name is string, data is Json) is string {
+        self.render(name: name, data: JsonRepresentation(data));
+    }
+
+    // Convenient context composition; no page class or receiver plumbing.
+    render(name is string, fields is ...Field) is string {
+        let given is @Field = fields...;
+        self.render(name: name, data: Record(given));
+    }
+
+    // A fresh, bounded set of indexes per render. Only referenced containers
+    // are entered. Callers keep resource owners alive until this returns.
+    render(name is string, data is Representation) is string {
         confirm bodies.has(name)
             else throw TemplateFailure.include("", "no template named " + name, "");
         let run = TemplateRun(bodies: bodies, html: html, limits: limits);
-        bodies[name].render(TemplateScope(data), run, name);
+        let root = TemplateData(
+            CheckedRepresentation(data, limits::Bounds::depth, limits::Bounds::data),
+            TemplateDataBudget(limits::Bounds::data)
+        );
+        bodies[name].render(TemplateScope(root), run, name);
     }
 }
 
@@ -348,4 +371,180 @@ test "a compiled library renders many data sets; chomping removes line breaks" {
         "<ul><li>1</li><li>2</li></ul>"
     );
     test.is(library.render(name: "t", data: ParsedJson("{\"xs\":[]}").root()), "<ul></ul>");
+}
+
+hidden object Unvisited does Representation {
+    Unvisited();
+
+    describe(output is Receiver) is void {
+        throw TemplateFailure.wrong_kind("", "unvisited", "");
+    }
+}
+
+hidden object CurrentNumber does Representation {
+    has calls is Atomic<int>;
+
+    CurrentNumber(calls is Atomic<int>) {
+        self.calls = calls;
+    }
+
+    describe(output is Receiver) is void {
+        calls.replace(calls.value() + 1);
+        output.integer(calls.value());
+    }
+}
+
+hidden object CountedRecord does Representation, Fields {
+    has calls is Atomic<int>;
+    has fields is @Field;
+
+    CountedRecord(calls is Atomic<int>, fields is @Field) {
+        self.calls = calls;
+        self.fields = fields;
+    }
+
+    describe(output is Receiver) is void {
+        output.record(self);
+    }
+
+    fields(output is FieldReceiver) is void {
+        calls.replace(calls.value() + 1);
+        for fields -> field {
+            field.describe(output);
+        }
+    }
+}
+
+hidden object CyclicRecord does Representation, Fields {
+    CyclicRecord();
+
+    describe(output is Receiver) is void {
+        output.record(self);
+    }
+
+    fields(output is FieldReceiver) is void {
+        output.field("again", self);
+    }
+}
+
+test "behavioral records are indexed once and unused descendants stay lazy" {
+    let root_reads = Atomic(0);
+    let child_reads = Atomic(0);
+    let scalar_reads = Atomic(0);
+    let root = CountedRecord(root_reads, [
+        Field("a", CurrentNumber(scalar_reads)),
+        Field("child", CountedRecord(child_reads, [Field("b", "B"), Field("unused", Unvisited())])),
+        Field("never", Unvisited())
+    ]);
+    let templates = TemplateLibrary(
+        sources: ["page": "[% a %]/[% child.b %]/[% a %]/[% child.absent | default('x') %]"],
+        mode: TemplateMode.text
+    ).compiled();
+    test.is(templates.render("page", root), "1/B/2/x");
+    test.is(root_reads.value(), 1);
+    test.is(child_reads.value(), 1);
+    test.is(scalar_reads.value(), 2);
+    test.is(templates.render("page", root), "3/B/4/x");
+    test.is(root_reads.value(), 2);
+    test.is(child_reads.value(), 2);
+}
+
+test "Rows size keeps projections deferred and loops reuse immediate references" {
+    let projections = Atomic(0);
+    let rows = Rows([10, 20], (n is int) is @Field {
+        projections.replace(projections.value() + 1);
+        [Field("n", n)];
+    });
+    let templates = TemplateLibrary(
+        sources: [
+            "size": "[% rows.size %]",
+            "loop": "[% rows.size %]:[% FOREACH row IN rows %][% loop.index %]/[% loop.count %]/[% loop.first %]/[% loop.last %]/[% loop.size %]=[% row.n %];[% END %]|[% FOREACH row IN rows %][% row.n %];[% END %]"
+        ],
+        mode: TemplateMode.text
+    ).compiled();
+    test.is(templates.render("size", Field("rows", rows)), "2");
+    test.is(projections.value(), 0);
+    test.is(
+        templates.render("loop", Field("rows", rows)),
+        "2:0/1/true/false/2=10;1/2/false/true/2=20;|10;20;"
+    );
+    test.is(projections.value(), 2);
+}
+
+test "separate positions have separate indexes even for the same provider" {
+    let reads = Atomic(0);
+    let shared = CountedRecord(reads, [Field("n", "x")]);
+    let templates = TemplateLibrary(
+        sources: ["p": "[% a.n %][% b.n %][% a.n %]"],
+        mode: TemplateMode.text
+    ).compiled();
+    test.is(templates.render("p", Field("a", shared), Field("b", shared)), "xxx");
+    test.is(reads.value(), 2);
+}
+
+test "representation scalars retain exact comparisons and containers cannot compare" {
+    let templates = TemplateLibrary(
+        sources: [
+            "p": "[% IF big == 9007199254740993 AND money > 12.34 %][% big %]|[% money %][% END %]",
+            "bad": "[% left == right %]"
+        ],
+        mode: TemplateMode.text
+    ).compiled();
+    test.is(
+        templates.render("p", Field("big", 9007199254740993), Field("money", Decimal("12.35"))),
+        "9007199254740993|12.35"
+    );
+    test.throws(TemplateFailure) {
+        templates.render("bad", Field("left", Record()), Field("right", Record()));
+    };
+    test.throws(TemplateFailure) {
+        templates.render("bad", Field("left", Sequence()), Field("right", Sequence()));
+    };
+}
+
+test "duplicate fields, data budget, recursive depth and raw bytes are refused" {
+    let templates = TemplateLibrary(
+        sources: ["p": "[% a %]", "deep": "[% again.again.again %]"],
+        mode: TemplateMode.text,
+        limits: TemplateLimits(data: 5, depth: 3)
+    ).compiled();
+    test.throws(InvalidRepresentation) {
+        templates.render("p", Field("a", 1), Field("a", 2));
+    };
+    test.throws(TemplateFailure) {
+        templates.render(
+            "p",
+            Field("a", 1),
+            Field("b", 2),
+            Field("c", 3),
+            Field("d", 4),
+            Field("e", 5)
+        );
+    };
+    let deep = TemplateLibrary(
+        sources: ["p": "[% again.again.again %]"],
+        mode: TemplateMode.text,
+        limits: TemplateLimits(depth: 3)
+    ).compiled();
+    test.throws(InvalidRepresentation) {
+        deep.render("p", CyclicRecord());
+    };
+    test.throws(TemplateFailure) {
+        templates.render("p", Field("a", [1.byte()]));
+    };
+}
+
+test "representation data uses the existing HTML checker and include scope" {
+    let templates = TemplateLibrary(
+        sources: [
+            "page": "[% WRAPPER layout %][% INCLUDE item user=profile %][% END %]",
+            "layout": "<main>[% content %]</main>",
+            "item": "<b title=\"[% user.name %]\">[% user.name %]</b>"
+        ],
+        mode: TemplateMode.html
+    ).compiled();
+    test.is(
+        templates.render("page", Field("profile", Record(Field("name", "<&\"")))),
+        "<main><b title=\"&lt;&amp;&quot;\">&lt;&amp;&quot;</b></main>"
+    );
 }

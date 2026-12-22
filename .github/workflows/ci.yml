@@ -15,11 +15,11 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  OKKAMA_VERSION: "0.7.5"
+  OKKAMA_VERSION: "0.12.1"
 
 jobs:
   okkama:
-    name: Okkama 0.7.5 (fmt, lint, check, unit tests, clean Blade project, the example run and compared)
+    name: Okkama 0.12.1 and representation std (checks, tests, Blade examples)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -28,13 +28,22 @@ jobs:
         run: |
           scripts/install-okkama.sh "$OKKAMA_VERSION" linux-x86_64 "$RUNNER_TEMP/okkama"
           echo "$RUNNER_TEMP/okkama/bin" >> "$GITHUB_PATH"
+      # Temporary cross-repository dependency, pinned to the reviewed std PR.
+      # Remove this checkout when the first release containing representation ships.
+      - uses: actions/checkout@v5
+        with:
+          repository: Okkama-lang/okkama
+          ref: cd969a84bb56cf44cfe1f7f99f280f4525fa6320
+          path: .test/okkama
+      - name: Select the companion standard library
+        run: echo "OKKAMA_STDLIB_DIR=$GITHUB_WORKSPACE/.test/okkama/std" >> "$GITHUB_ENV"
       - name: Format
         run: okkama fmt --check src/*.ok examples/*.ok
       - name: Lint and check the package
         run: |
           for f in src/*.ok; do okkama lint "$f"; okkama check "$f"; done
       - name: Unit tests
-        run: for f in src/html.ok src/templates.ok; do okkama run -t "$f"; done
+        run: for f in src/html.ok src/templates.ok src/views.ok; do okkama run -t "$f"; done
       - name: Clean Blade project; sync, check and lint every program
         run: OKKAMA_TEMPLATES_CHECK_ONLY=1 scripts/okkama-tests.sh
       - name: blade build and run of the example (output compared), unit tests from the installed copy

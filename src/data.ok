@@ -1,0 +1,232 @@
+module templates/data;
+
+// Render-local indexes of immediate child references. Never a normalized
+// document: a child is not described until an expression enters it. Scalars
+// are observed again on each lookup. Resource owners must outlive the render.
+
+import "representation" take Representation, Receiver, Fields, FieldReceiver, Items, ItemReceiver;
+import "json" take Json, JsonKind;
+import "math/decimal" take Decimal;
+import "async/atomic" take Atomic;
+import "failure" take TemplateFailure;
+
+// One shared bound for observations and indexed children in one render.
+object TemplateDataBudget {
+    has maximum is int;
+    has spent is Atomic<int>;
+
+    // A shared render-local observation and reference budget.
+    TemplateDataBudget(maximum is int) {
+        self.maximum = maximum;
+        spent = Atomic(0);
+    }
+
+    // Reserves one unit before observation or retention.
+    charge() is void {
+        confirm spent.value() < maximum
+            else throw TemplateFailure.limit("data observations and references", maximum, "");
+        spent.replace(spent.value() + 1);
+    }
+}
+
+// One logical position, not a cache by domain-object identity.
+object TemplateData {
+    has origin is Representation;
+    has budget is TemplateDataBudget;
+    has indexed is Atomic<@TemplateDataValue>;
+
+    // Keeps a checked representation and the render budget.
+    TemplateData(origin is Representation, budget is TemplateDataBudget) {
+        self.origin = origin;
+        self.budget = budget;
+        let empty is @TemplateDataValue = [];
+        indexed = Atomic(empty);
+    }
+
+    // Composite membership is fixed after the first successful enumeration.
+    // Leaf values are not memoized. No provider-owned Fields/Items escapes its
+    // callback: its immediate references are collected while the call is live.
+    value() is TemplateDataValue {
+        budget.charge();
+        let ready = indexed.value();
+        if ready.size() > 0 {
+            return ready[0];
+        }
+        let receiver = DataReceiver(budget);
+        origin.describe(receiver);
+        let value = receiver.result();
+        if value.kind() == JsonKind.object_value || value.kind() == JsonKind.array_value {
+            indexed.replace([value]);
+        }
+        value;
+    }
+}
+
+// A single observation. Json is used for scalar arithmetic/quoting only;
+// objects and lists hold references to behaviors, not Json subtrees.
+object TemplateDataValue {
+    has kind is JsonKind;
+    has scalar is Json;
+    has fields is %string:TemplateData;
+    has elements is @TemplateData;
+
+    // A scalar observation; no child collection is built.
+    TemplateDataValue(scalar is Json) {
+        self.scalar = scalar;
+        kind = scalar.kind();
+        fields = [:];
+        elements = [];
+    }
+
+    // One complete record index, preserving child behavior.
+    TemplateDataValue(fields is %string:TemplateData) {
+        self.fields = fields;
+        kind = JsonKind.object_value;
+        scalar = Json();
+        elements = [];
+    }
+
+    // One complete sequence index, preserving child behavior.
+    TemplateDataValue(elements is @TemplateData) {
+        self.elements = elements;
+        kind = JsonKind.array_value;
+        scalar = Json();
+        fields = [:];
+    }
+
+    // The kind delivered in this observation.
+    kind() is JsonKind {
+        kind;
+    }
+
+    // The scalar payload; composite callers use member/items instead.
+    scalar() is Json {
+        scalar;
+    }
+
+    // Whether the immediate record index contains name.
+    has(name is string) is bool {
+        fields.has(name);
+    }
+
+    // The immediate child reference named by the record.
+    member(name is string) is TemplateData {
+        fields[name];
+    }
+
+    // The ordered immediate child references of a sequence.
+    items() is @TemplateData {
+        elements;
+    }
+
+    // The immediate container size or the string character count.
+    size() is int {
+        if kind == JsonKind.object_value {
+            fields.size();
+        }
+        else if kind == JsonKind.array_value {
+            elements.size();
+        }
+        else if kind == JsonKind.string_value {
+            scalar.text().length();
+        }
+        else {
+            0;
+        }
+    }
+}
+
+hidden object DataReceiver does Receiver {
+    has budget is TemplateDataBudget;
+    has result is Atomic<@TemplateDataValue>;
+
+    DataReceiver(budget is TemplateDataBudget) {
+        self.budget = budget;
+        let empty is @TemplateDataValue = [];
+        result = Atomic(empty);
+    }
+
+    result() is TemplateDataValue {
+        result.value()[0];
+    }
+
+    null_value() is void {
+        result.replace([TemplateDataValue(Json())]);
+    }
+
+    boolean(value is bool) is void {
+        result.replace([TemplateDataValue(Json(value))]);
+    }
+
+    integer(value is int) is void {
+        result.replace([TemplateDataValue(Json(value))]);
+    }
+
+    floating(value is float) is void {
+        result.replace([TemplateDataValue(Json(value))]);
+    }
+
+    decimal(value is Decimal) is void {
+        result.replace([TemplateDataValue(Json(value))]);
+    }
+
+    text(value is string) is void {
+        result.replace([TemplateDataValue(Json(value))]);
+    }
+
+    bytes(value is @byte) is void {
+        throw TemplateFailure.wrong_kind("", "bytes need an explicit text encoding", "");
+    }
+
+    record(fields is Fields) is void {
+        let collector = DataFields(budget);
+        fields.fields(collector);
+        result.replace([TemplateDataValue(fields: collector.result())]);
+    }
+
+    sequence(items is Items) is void {
+        let collector = DataItems(budget);
+        items.items(collector);
+        result.replace([TemplateDataValue(elements: collector.result())]);
+    }
+}
+
+hidden object DataFields does FieldReceiver {
+    has budget is TemplateDataBudget;
+    has values is Atomic<%string:TemplateData>;
+
+    DataFields(budget is TemplateDataBudget) {
+        self.budget = budget;
+        let empty is %string:TemplateData = [:];
+        values = Atomic(empty);
+    }
+
+    field(name is string, value is Representation) is void {
+        budget.charge();
+        values.replace(values.value() + [name: TemplateData(value, budget)]);
+    }
+
+    result() is %string:TemplateData {
+        values.value();
+    }
+}
+
+hidden object DataItems does ItemReceiver {
+    has budget is TemplateDataBudget;
+    has values is Atomic<@TemplateData>;
+
+    DataItems(budget is TemplateDataBudget) {
+        self.budget = budget;
+        let empty is @TemplateData = [];
+        values = Atomic(empty);
+    }
+
+    item(value is Representation) is void {
+        budget.charge();
+        values.replace(values.value() + [TemplateData(value, budget)]);
+    }
+
+    result() is @TemplateData {
+        values.value();
+    }
+}

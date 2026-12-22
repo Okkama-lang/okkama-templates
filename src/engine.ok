@@ -6,13 +6,15 @@ module templates/engine;
 
 import "json" take Json, JsonField, JsonKind;
 import "async/atomic" take Atomic;
+import "data" take TemplateData;
 import "strings/buffer" take TextBuffer;
-import "value" take TemplateValue, TemplateValueKind, TemplateFailure, TemplateLocation;
+import "value" take TemplateValue, TemplateValueKind;
+import "failure" take TemplateFailure, TemplateLocation;
 import "html" take HtmlPlace, HtmlEscaped;
 
 // The bounds of one library and its renders.
 object TemplateLimits {
-    has source, nesting, includes, iterations, output is int;
+    has source, nesting, includes, iterations, output, data, depth is int;
 
     // Characters of one template's source, nesting of blocks in one template,
     // depth of INCLUDE and WRAPPER, loop iterations and output characters of one
@@ -22,19 +24,39 @@ object TemplateLimits {
         nesting is int = 32,
         includes is int = 16,
         iterations is int = 100000,
-        output is int = 4194304
+        output is int = 4194304,
+        data is int = 100000,
+        depth is int = 64
     ) {
-        confirm source > 0 && nesting > 0 && includes > 0 && iterations > 0 && output > 0
+        confirm source > 0
+            && nesting > 0
+            && includes > 0
+            && iterations > 0
+            && output > 0
+            && data > 0
+            && depth > 0
             else throw TemplateFailure.limit("a bound", 0, "bounds must be positive");
         self.source = source;
         self.nesting = nesting;
         self.includes = includes;
         self.iterations = iterations;
         self.output = output;
+        self.data = data;
+        self.depth = depth;
     }
 
     // What the compiler and the renderer read.
     cap Bounds {
+        // Total observations/indexed child references per render.
+        data is int {
+            data;
+        }
+
+        // Entered representation levels.
+        depth is int {
+            depth;
+        }
+
         // Characters of one template's source.
         source is int {
             source;
@@ -65,17 +87,17 @@ object TemplateLimits {
 // The names a render can see: the data, and local names of loops, includes
 // and wrappers, which shadow it.
 object TemplateScope {
-    has root is Json;
+    has root is TemplateData;
     has locals is %string:TemplateValue;
 
     // The data alone.
-    TemplateScope(root is Json) {
+    TemplateScope(root is TemplateData) {
         self.root = root;
         locals = [:];
     }
 
     // root with locals.
-    TemplateScope(root is Json, locals is %string:TemplateValue) {
+    TemplateScope(root is TemplateData, locals is %string:TemplateValue) {
         self.root = root;
         self.locals = locals;
     }
@@ -91,55 +113,13 @@ object TemplateScope {
     value(parts is @string) is TemplateValue {
         let first = parts[0];
         let start = if locals.has(first) {
-            locals[first];
-        }
-        else if root.kind() == JsonKind.object_value && root.has(first) {
-            TemplateValue(root.get(first));
+            locals[first].fresh();
         }
         else {
-            TemplateValue(missing: first);
+            TemplateValue(root).member(first, first);
         };
         (1..parts.size()).reduce(start) -> found, index {
-            let part = parts[index];
-            let path = parts.slice(0, index + 1).join(".");
-            if found::Spec::kind != TemplateValueKind.json {
-                TemplateValue(missing: path);
-            }
-            else {
-                let json = found.json();
-                match json.kind() {
-                    case JsonKind.object_value {
-                        if json.has(part) {
-                            TemplateValue(json.get(part));
-                        }
-                        else if part == "size" {
-                            TemplateValue(Json(json.size()));
-                        }
-                        else {
-                            TemplateValue(missing: path);
-                        }
-                    }
-                    case JsonKind.array_value {
-                        if part == "size" {
-                            TemplateValue(Json(json.size()));
-                        }
-                        else {
-                            TemplateValue(missing: path);
-                        }
-                    }
-                    case JsonKind.string_value {
-                        if part == "size" {
-                            TemplateValue(Json(json.text().length()));
-                        }
-                        else {
-                            TemplateValue(missing: path);
-                        }
-                    }
-                    case _ {
-                        TemplateValue(missing: path);
-                    }
-                }
-            }
+            found.member(parts[index], parts.slice(0, index + 1).join("."));
         };
     }
 }
@@ -334,8 +314,8 @@ object TemplateOperation does TemplateExpression {
     // A condition's value: true or false, nothing else.
     truth(value is TemplateValue, trace is string) is bool {
         let present = self.present(value, trace);
-        confirm present::Spec::kind == TemplateValueKind.json
-            && present.json().kind() == JsonKind.boolean_value
+        confirm present::Spec::kind == TemplateValueKind.data
+            && present.data().kind() == JsonKind.boolean_value
             else throw TemplateFailure.wrong_kind(
                 location.text(),
                 "a condition must be true or false; compare it, or use .size",
@@ -357,8 +337,8 @@ object TemplateOperation does TemplateExpression {
             return if origin.empty(): operands[1].value(scope, trace) else: origin;
         }
         let value = self.present(origin, trace);
-        confirm value::Spec::kind == TemplateValueKind.json
-            && value.json().kind() == JsonKind.string_value
+        confirm value::Spec::kind == TemplateValueKind.data
+            && value.data().kind() == JsonKind.string_value
             else throw TemplateFailure.wrong_kind(location.text(), name + " takes a string", trace);
         let text = value.json().text();
         TemplateValue(
@@ -504,10 +484,10 @@ object TemplateForeach does TemplateNode {
         let value = list.value(scope, trace);
         confirm value::Spec::kind != TemplateValueKind.missing
             else throw TemplateFailure.missing(location.text(), value::Spec::path, trace);
-        confirm value::Spec::kind == TemplateValueKind.json
-            && value.json().kind() == JsonKind.array_value
+        confirm value::Spec::kind == TemplateValueKind.data
+            && value.data().kind() == JsonKind.array_value
             else throw TemplateFailure.wrong_kind(location.text(), "FOREACH needs a list", trace);
-        let items = value.json().items();
+        let items = value.data().items();
         let buffer = TextBuffer();
         for 0..items.size() -> index {
             run.iterated(trace);

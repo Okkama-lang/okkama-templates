@@ -1,0 +1,224 @@
+module templates/views;
+
+// HTTP convenience over the same engine. A handler gathers service results,
+// maps its explicit public fields, then returns views.render("orders", ...).
+// Templates are cached; data, indexes and responses are never shared.
+
+import "templates" take TemplateLibrary, TemplateMode, CompiledTemplates;
+import "engine" take TemplateLimits;
+import "failure" take TemplateFailure;
+import "representation" take Representation, Receiver, Record, Field;
+import "representation/json" take RepresentationJson;
+import "async/atomic" take Atomic;
+import "http/message" take Responding, Response;
+import "http/body" take TextBody;
+import "http/status" take Status;
+import "encoding/utf" take Utf8Decoded;
+
+// Output format. String is a return type, selected with render_to_string().
+enum Format = (
+    // A named template with contextual HTML checks and escaped data.
+    html,
+    // A named template with unescaped text substitutions.
+    text,
+    // Structured data serialized directly, without a template.
+    json
+);
+
+// An inconsistent combination of output format and template name.
+enum RenderError is Error = (
+    // HTML and text need a named template.
+    template_required,
+    // JSON serialization does not accept a template name.
+    json_has_no_template
+);
+
+// A reusable renderer of named HTML/text templates and structured JSON.
+object Views {
+    has html, text is %string:string;
+    has limits is TemplateLimits;
+    has libraries is Atomic<%string:CompiledTemplates>;
+
+    // Named sources, normally loaded by the application's startup code.
+    // HTML and text have separate libraries so a text template cannot bypass
+    // the HTML context checker through INCLUDE or WRAPPER.
+    Views(
+        html is %string:string = [:],
+        text is %string:string = [:],
+        limits is TemplateLimits = TemplateLimits()
+    ) {
+        self.html = html;
+        self.text = text;
+        self.limits = limits;
+        let empty is %string:CompiledTemplates = [:];
+        libraries = Atomic(empty);
+    }
+
+    // HTML is the default. Rendering completes before a response is returned.
+    render(name is string, fields is ...Field) is Responding {
+        let given is @Field = fields...;
+        self.render(name, Format.html, Record(given));
+    }
+
+    // Renders a representation as HTML into a complete response.
+    render(name is string, data is Representation) is Responding {
+        self.render(name, Format.html, data);
+    }
+
+    // Renders explicit fields as the selected HTML/text format into a complete response.
+    render(name is string, format is Format, fields is ...Field) is Responding {
+        let given is @Field = fields...;
+        self.render(name, format, Record(given));
+    }
+
+    // Renders a representation as the selected HTML/text format into a complete response.
+    render(name is string, format is Format, data is Representation) is Responding {
+        let rendered = self.render_to_string(name, format, data);
+        RenderedReply(
+            rendered,
+            if format == Format.html: "text/html; charset=utf-8" else: "text/plain; charset=utf-8"
+        );
+    }
+
+    // JSON serializes the same context, with no template or parse round trip.
+    render(format is Format, fields is ...Field) is Responding {
+        let given is @Field = fields...;
+        self.render(format, Record(given));
+    }
+
+    // Renders a representation as JSON into a complete response.
+    render(format is Format, data is Representation) is Responding {
+        RenderedReply(self.render_to_string(format, data), "application/json");
+    }
+
+    // The same operations returning plain strings, useful outside HTTP.
+    render_to_string(name is string, fields is ...Field) is string {
+        let given is @Field = fields...;
+        self.render_to_string(name, Format.html, Record(given));
+    }
+
+    // Renders a representation as HTML into a complete string.
+    render_to_string(name is string, data is Representation) is string {
+        self.render_to_string(name, Format.html, data);
+    }
+
+    // Renders explicit fields as the selected HTML/text format into a complete string.
+    render_to_string(name is string, format is Format, fields is ...Field) is string {
+        let given is @Field = fields...;
+        self.render_to_string(name, format, Record(given));
+    }
+
+    // Renders a representation as the selected HTML/text format into a complete string.
+    render_to_string(name is string, format is Format, data is Representation) is string {
+        confirm format != Format.json else throw RenderError.json_has_no_template;
+        self.library(format).render(name: name, data: data);
+    }
+
+    // Renders explicit fields as JSON into a complete string.
+    render_to_string(format is Format, fields is ...Field) is string {
+        let given is @Field = fields...;
+        self.render_to_string(format, Record(given));
+    }
+
+    // Renders a representation as JSON into a complete string.
+    render_to_string(format is Format, data is Representation) is string {
+        confirm format == Format.json else throw RenderError.template_required;
+        RepresentationJson(
+            origin: data,
+            depth: limits::Bounds::depth,
+            members: limits::Bounds::data,
+            output_limit: limits::Bounds::output
+        ).string();
+    }
+
+    hidden library(format is Format) is CompiledTemplates {
+        let name = if format == Format.html: "html" else: "text";
+        let known = libraries.value();
+        if known.has(name) {
+            return known[name];
+        }
+        let compiled = TemplateLibrary(
+            sources: if format == Format.html: html else: text,
+            mode: if format == Format.html: TemplateMode.html else: TemplateMode.text,
+            limits: limits
+        ).compiled();
+        libraries.replace(libraries.value() + [name: compiled]);
+        compiled;
+    }
+}
+
+hidden object RenderedReply does Responding {
+    has text, media is string;
+
+    RenderedReply(text is string, media is string) {
+        self.text = text;
+        self.media = media;
+    }
+
+    response() is Response {
+        Response(status: Status.ok, content: TextBody(text: text, media_type: media));
+    }
+}
+
+test "one render returns HTML text or JSON with its media type" {
+    let views = Views(html: ["page": "<p>[% name %]</p>"], text: ["mail": "Hi [% name %]"]);
+    let html = views.render("page", Field("name", "Ada & Bob")).response();
+    test.is(html::Head::headers.text("Content-Type"), "text/html; charset=utf-8");
+    test.is(Utf8Decoded(html.body().contained() else []).string(), "<p>Ada &amp; Bob</p>");
+    let plain = views.render("mail", Format.text, Field("name", "Ada & Bob")).response();
+    test.is(plain::Head::headers.text("Content-Type"), "text/plain; charset=utf-8");
+    test.is(Utf8Decoded(plain.body().contained() else []).string(), "Hi Ada & Bob");
+    let json = views.render(Format.json, Field("name", "Ada & Bob")).response();
+    test.is(json::Head::headers.text("Content-Type"), "application/json");
+    test.is(Utf8Decoded(json.body().contained() else []).string(), "{\"name\":\"Ada & Bob\"}");
+    test.is(views.render_to_string("page", Field("name", "other")), "<p>other</p>");
+}
+
+test "format selection is explicit and JSON never runs a template" {
+    let views = Views(html: ["broken": "[% UNKNOWN %]"]);
+    test.is(views.render_to_string(Format.json, Field("ok", true)), "{\"ok\":true}");
+    test.throws(RenderError) {
+        views.render_to_string(Format.html, Field("ok", true));
+    };
+    test.throws(RenderError) {
+        views.render_to_string("broken", Format.json, Field("ok", true));
+    };
+}
+
+hidden object ClosingValue does Representation {
+    has closed is Atomic<int>;
+
+    ClosingValue(closed is Atomic<int>) {
+        self.closed = closed;
+    }
+
+    describe(output is Receiver) is void {
+        confirm closed.value() == 0;
+        output.text("live");
+    }
+
+    destroy {
+        closed.replace(closed.value() + 1);
+    }
+}
+
+hidden object ReplyFromScope {
+    ReplyFromScope();
+
+    make(views is Views, closed is Atomic<int>) is Responding {
+        let source = ClosingValue(closed);
+        views.render("page", Field("name", source));
+    }
+}
+
+test "completed replies outlive input resources and errors unwind their owner" {
+    let closed = Atomic(0);
+    let reply = ReplyFromScope().make(Views(html: ["page": "[% name %]/[% name %]"]), closed);
+    test.is(closed.value(), 1);
+    test.is(Utf8Decoded(reply.response().body().contained() else []).string(), "live/live");
+    let failed = Atomic(0);
+    test.throws(TemplateFailure) {
+        ReplyFromScope().make(Views(html: ["page": "[% name %][% absent %]"]), failed);
+    };
+    test.is(failed.value(), 1);
+}

@@ -1,0 +1,43 @@
+module templates/failure;
+
+// Where in which template something is.
+object TemplateLocation {
+    has name is string;
+    has line, column is int;
+
+    // line and column (from 1) of template name.
+    TemplateLocation(name is string, line is int, column is int) {
+        self.name = name;
+        self.line = line;
+        self.column = column;
+    }
+
+    // The same place offset columns to the right.
+    shifted(offset is int) is TemplateLocation {
+        TemplateLocation(name, line, column + offset);
+    }
+
+    // `page:3:14`.
+    text() is string {
+        name + ":" + line.string() + ":" + column.string();
+    }
+}
+
+// Why a template did not compile or render: what, where, and the includes
+// that led there (`page > order_list > item`).
+enum TemplateFailure is Error = (
+    // The template text is not valid: an unknown directive, a bad expression,
+    // an END too many or too few.
+    syntax(location is string, message is string),
+    // A value the template asked for is not in the data.
+    missing(location is string, path is string, trace is string),
+    // A value of the wrong kind: a condition that is not true or false, a
+    // comparison of a number with text, a loop over something not a list.
+    wrong_kind(location is string, message is string, trace is string),
+    // An INCLUDE or WRAPPER of a name the library does not have, or a cycle.
+    include(location is string, message is string, trace is string),
+    // A value placed where HTML mode cannot escape it safely.
+    unsafe(location is string, message is string),
+    // A configured bound was exceeded.
+    limit(what is string, bound is int, trace is string)
+);

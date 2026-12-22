@@ -12,7 +12,7 @@ module templates/syntax;
 import "json" take Json, ParsedJson;
 import "async/atomic" take Atomic;
 import "math/decimal" take Decimal;
-import "value" take TemplateFailure, TemplateLocation;
+import "failure" take TemplateFailure, TemplateLocation;
 import "html" take HtmlContext, HtmlPlace;
 import "engine" take TemplateExpression, TemplateNode, TemplateBody, TemplateLiteral,
     TemplateLookup, TemplateOperation, TemplateText, TemplateOutput, TemplateBranch, TemplateIf,
