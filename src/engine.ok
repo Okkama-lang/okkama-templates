@@ -6,7 +6,7 @@ module templates/engine;
 
 import "json" take Json, JsonField, JsonKind;
 import "async/atomic" take Atomic;
-import "data" take TemplateData;
+import "data" take TemplateData, TemplateDataValue;
 import "strings/buffer" take TextBuffer;
 import "value" take TemplateValue, TemplateValueKind;
 import "failure" take TemplateFailure, TemplateLocation;
@@ -116,7 +116,7 @@ object TemplateScope {
             locals[first].fresh();
         }
         else {
-            TemplateValue(root).member(first, first);
+            TemplateValue(root).member(name: first, path: first, synthetic: false);
         };
         (1..parts.size()).reduce(start) -> found, index {
             found.member(parts[index], parts.slice(0, index + 1).join("."));
@@ -165,6 +165,24 @@ object TemplateRun {
         confirm written.value() <= limits::Bounds::output
             else throw TemplateFailure.limit("output characters", limits::Bounds::output, trace);
         text;
+    }
+
+    // Check an escaped length before constructing its buffer.
+    check_output(size is int, trace is string) is void {
+        confirm size <= limits::Bounds::output - written.value()
+            else throw TemplateFailure.limit("output characters", limits::Bounds::output, trace);
+    }
+
+    // Starts a separately bounded wrapper buffer and returns the caller's count.
+    capturing() is int {
+        let previous = written.value();
+        written.replace(0);
+        previous;
+    }
+
+    // Restores the caller before the layout emits the captured text.
+    captured(previous is int) is void {
+        written.replace(previous);
     }
 
     // How deep includes may go.
@@ -334,16 +352,20 @@ object TemplateOperation does TemplateExpression {
         let name = operator.slice(1, operator.length());
         let origin = operands[0].value(scope, trace);
         if name == "default" {
-            return if origin.empty(): operands[1].value(scope, trace) else: origin;
+            let selected = if origin.empty(): operands[1].value(scope, trace) else: origin;
+            if selected::Spec::kind == TemplateValueKind.data {
+                selected.data();
+            }
+            return selected;
         }
         let value = self.present(origin, trace);
         confirm value::Spec::kind == TemplateValueKind.data
             && value.data().kind() == JsonKind.string_value
             else throw TemplateFailure.wrong_kind(location.text(), name + " takes a string", trace);
-        let text = value.json().text();
+        let text = value.data().text();
         TemplateValue(
-            Json(
-                if name == "upper" {
+            TemplateDataValue(
+                text: if name == "upper" {
                     text.upper();
                 }
                 else if name == "lower" {
@@ -402,10 +424,17 @@ object TemplateOutput does TemplateNode {
                 );
             return run.wrote(value.markup(), trace);
         }
+        run.check_output(value.data().minimum_output_length(), trace);
         let shown = value.shown();
         confirm shown.reason() == ""
             else throw TemplateFailure.wrong_kind(location.text(), shown.reason(), trace);
-        run.wrote(if run.html(): HtmlEscaped(shown.text()).string() else: shown.text(), trace);
+        if run.html() {
+            run.check_output(shown.text().length(), trace);
+            let escaped = HtmlEscaped(shown.text());
+            run.check_output(escaped.length(), trace);
+            return run.wrote(escaped.string(), trace);
+        }
+        run.wrote(shown.text(), trace);
     }
 }
 
@@ -487,7 +516,7 @@ object TemplateForeach does TemplateNode {
         confirm value::Spec::kind == TemplateValueKind.data
             && value.data().kind() == JsonKind.array_value
             else throw TemplateFailure.wrong_kind(location.text(), "FOREACH needs a list", trace);
-        let items = value.data().items();
+        let items = value.data();
         let buffer = TextBuffer();
         for 0..items.size() -> index {
             run.iterated(trace);
@@ -498,7 +527,7 @@ object TemplateForeach does TemplateNode {
                 JsonField("last", index == items.size() - 1),
                 JsonField("size", items.size())
             );
-            let inner = scope.bound(name, TemplateValue(items[index])).bound(
+            let inner = scope.bound(name, TemplateValue(items.at(index))).bound(
                 "loop",
                 TemplateValue(loop_value)
             );
@@ -566,7 +595,9 @@ object TemplateInclude does TemplateNode {
             argument.bound(bound, scope, trace);
         };
         let inner = if wrapper {
+            let previous = run.capturing();
             let content = TemplateNodes(body).render(scope, run, trace);
+            run.captured(previous);
             let made = if run.html() {
                 TemplateValue(markup: content, made: true);
             }

@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # A clean Blade consumer: sync, check, build, compare every example, then test
-# the installed copy. Needs Okkama 0.12.1 plus the representation std revision
-# pinned by CI (or a later release containing it), blade, git and rsync.
+# the installed copy. Needs Okkama 0.14.0 or a 0.13 nightly, blade, git and rsync.
 set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"
-work="${OKKAMA_TEMPLATES_TEST_DIR:-$here/.test}/blade"
+test_dir="${OKKAMA_TEMPLATES_TEST_DIR:-$here/.test}"
+mkdir -p "$test_dir"
+test_dir="$(cd "$test_dir" && pwd)"
+work="$test_dir/blade"
 rm -rf "$work"
 mkdir -p "$work/templates" "$work/app/src"
 (cd "$here" && git ls-files -co --exclude-standard | grep -v '^\.test/' | rsync -a --files-from=- ./ "$work/templates/")

@@ -8,9 +8,7 @@ import "json" take Json, JsonKind;
 import "compare" take Order;
 import "async/atomic" take Atomic;
 import "failure" take TemplateFailure;
-import "data" take TemplateData, TemplateDataValue, TemplateDataBudget;
-import "representation/json" take JsonRepresentation;
-import "representation/checked" take CheckedRepresentation;
+import "data" take TemplateData, TemplateDataValue;
 
 // What a value is.
 enum TemplateValueKind = (
@@ -35,10 +33,16 @@ object TemplateValue {
         let empty is @TemplateDataValue = [];
         observation = Atomic(empty);
         kind = TemplateValueKind.data;
-        origin = TemplateData(
-            CheckedRepresentation(JsonRepresentation(json)),
-            TemplateDataBudget(100000)
-        );
+        origin = TemplateData(json: json);
+        markup = "";
+        path = "";
+    }
+
+    // Engine-transformed text also stays native until explicit Json conversion.
+    TemplateValue(observed is TemplateDataValue) {
+        observation = Atomic([observed]);
+        kind = TemplateValueKind.data;
+        origin = TemplateData(json: Json());
         markup = "";
         path = "";
     }
@@ -53,10 +57,11 @@ object TemplateValue {
         path = "";
     }
 
-    // A new expression observes a scalar again; container indexes are shared.
+    // Preserve a filter-selected observation; unobserved bindings stay behavioral.
     fresh() is TemplateValue {
         if kind == TemplateValueKind.data {
-            TemplateValue(origin);
+            let ready = observation.value();
+            if ready.size() > 0: self else: TemplateValue(origin);
         }
         else {
             self;
@@ -75,7 +80,7 @@ object TemplateValue {
     }
 
     // Ordinary members win over the size pseudo-property.
-    member(name is string, path is string) is TemplateValue {
+    member(name is string, path is string, synthetic is bool = true) is TemplateValue {
         if kind != TemplateValueKind.data {
             return TemplateValue(missing: path);
         }
@@ -83,7 +88,8 @@ object TemplateValue {
         if value.kind() == JsonKind.object_value && value.has(name) {
             return TemplateValue(value.member(name));
         }
-        if name == "size"
+        if synthetic
+            && name == "size"
             && (value.kind() == JsonKind.object_value
             || value.kind() == JsonKind.array_value
             || value.kind() == JsonKind.string_value) {
@@ -98,10 +104,7 @@ object TemplateValue {
         observation = Atomic(empty);
         confirm made else throw TemplateFailure.unsafe("", "markup is made by the engine only");
         kind = TemplateValueKind.markup;
-        origin = TemplateData(
-            CheckedRepresentation(JsonRepresentation(Json())),
-            TemplateDataBudget(1)
-        );
+        origin = TemplateData(json: Json());
         self.markup = markup;
         path = "";
     }
@@ -111,10 +114,7 @@ object TemplateValue {
         let empty is @TemplateDataValue = [];
         observation = Atomic(empty);
         kind = TemplateValueKind.missing;
-        origin = TemplateData(
-            CheckedRepresentation(JsonRepresentation(Json())),
-            TemplateDataBudget(1)
-        );
+        origin = TemplateData(json: Json());
         markup = "";
         path = missing;
     }
@@ -134,7 +134,7 @@ object TemplateValue {
 
     // The JSON value; for markup, its text.
     json() is Json {
-        self.data().scalar();
+        if kind == TemplateValueKind.markup: Json(markup) else: self.data().json();
     }
 
     // The engine-made markup.
@@ -156,7 +156,7 @@ object TemplateValue {
                 true;
             }
             case JsonKind.string_value {
-                self.json().text() == "";
+                self.data().size() == 0;
             }
             case JsonKind.array_value {
                 self.data().size() == 0;
@@ -177,7 +177,7 @@ object TemplateValue {
         }
         match self.data().kind() {
             case JsonKind.string_value {
-                TemplateShown(text: self.json().text(), reason: "");
+                TemplateShown(text: self.data().text(), reason: "");
             }
             case JsonKind.number_value {
                 TemplateShown(text: self.json().string(), reason: "");
@@ -204,7 +204,7 @@ object TemplateValue {
         if self.plain() && (other::Spec::kind == TemplateValueKind.data) && left == right {
             let same = match left {
                 case JsonKind.string_value {
-                    self.json().text() == other.json().text();
+                    self.data().text() == other.data().text();
                 }
                 case JsonKind.number_value {
                     self.json().number().order(other.json().number()) == Order.equal;
@@ -245,7 +245,7 @@ object TemplateValue {
             && (other::Spec::kind == TemplateValueKind.data)
             && left == right
             && left == JsonKind.string_value {
-            let order = self.json().text().order(other.json().text());
+            let order = self.data().text().order(other.data().text());
             return TemplateComparison(order: TemplateOrder(order).sign(), reason: "");
         }
         TemplateComparison(order: 0, reason: "only two numbers or two strings are ordered")

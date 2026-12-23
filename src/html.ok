@@ -8,10 +8,12 @@ module templates/html;
 // tag or an unquoted attribute, in a comment, in <script> or <style>, in an
 // event attribute (on…), in style and in attributes that take a URL (href,
 // src, action, formaction, srcset, poster, cite, data, background, xlink:href).
-// The context is read from the template's text in source order, the text of
-// every branch included, so a template must be well-formed HTML in that order.
+// Branches are checked from a common start and must agree at their join.
+// Each template starts and ends in text context.
 
 import "strings/buffer" take TextBuffer;
+import "json" take Json;
+import "failure" take TemplateFailure;
 
 // Where a value lands.
 enum HtmlPlace = (
@@ -19,6 +21,8 @@ enum HtmlPlace = (
     text,
     // A quoted value of an ordinary attribute.
     attribute,
+    // Escaped text in textarea/title; engine markup is forbidden.
+    rcdata,
     // Anywhere a value cannot be escaped safely.
     refused
 );
@@ -48,6 +52,14 @@ object HtmlContext {
         if state == 0 {
             return HtmlVerdict(place: HtmlPlace.text, reason: "");
         }
+        if state == 11 && ["textarea", "title"].contains(raw) {
+            return if attribute == "" {
+                HtmlVerdict(place: HtmlPlace.rcdata, reason: "in <" + raw + ">");
+            }
+            else {
+                HtmlVerdict(place: HtmlPlace.refused, reason: "in a possible RCDATA end tag");
+            };
+        }
         if state == 6 || state == 7 {
             if attribute.starts_with("on") {
                 return HtmlVerdict(
@@ -55,23 +67,29 @@ object HtmlContext {
                     reason: "an event attribute (" + attribute + ") runs script"
                 );
             }
-            if [
-                "href",
-                "src",
-                "action",
-                "formaction",
-                "srcset",
-                "poster",
-                "cite",
-                "data",
-                "background",
-                "xlink:href",
-                "style"
-            ].contains(attribute) {
+            if (raw == "meta" && attribute == "content")
+                || [
+                    "href",
+                    "src",
+                    "action",
+                    "formaction",
+                    "srcset",
+                    "imagesrcset",
+                    "poster",
+                    "cite",
+                    "data",
+                    "background",
+                    "xlink:href",
+                    "style",
+                    "srcdoc",
+                    "codebase",
+                    "manifest",
+                    "ping"
+                ].contains(attribute) {
                 return HtmlVerdict(
                     place: HtmlPlace.refused,
                     reason: "the " + attribute +
-                        " attribute takes a URL or CSS, which this engine does not check"
+                        " attribute takes a URL, CSS or nested HTML, which this engine does not check"
                 );
             }
             return HtmlVerdict(place: HtmlPlace.attribute, reason: "");
@@ -92,6 +110,15 @@ object HtmlContext {
             case 10 {
                 "after an attribute name";
             }
+            case 12 {
+                "unsupported HTML tokenizer construct: " + raw;
+            }
+            case 14 {
+                "after a conditional attribute or tag name; a separator is required";
+            }
+            case 16 {
+                "after conditional attributes; assigning a value is ambiguous";
+            }
             case 11 {
                 "in <" + raw + ">";
             }
@@ -100,6 +127,72 @@ object HtmlContext {
             }
         };
         HtmlVerdict(place: HtmlPlace.refused, reason: reason);
+    }
+
+    // Equal parser states at a control-flow join. Completed safe boolean
+    // attributes may be omitted, including the common conditional checked flag.
+    same(other is HtmlContext) is bool {
+        self.signature() == other.signature();
+    }
+
+    // A join may contain a pending optional boolean name. Keep that fact:
+    // '=' and name continuations cannot safely follow it on every path.
+    canonical() is HtmlContext {
+        self.joined(self);
+    }
+
+    // Keep definite between-attribute states; only pending names need a guard.
+    // A join is checked with same() before merging its uncertainty.
+    joined(other is HtmlContext) is HtmlContext {
+        if !self.joinable() || (state == 9 && other.join_state() == 9) {
+            self;
+        }
+        else if [9, 10, 16].contains(state) && [9, 16].contains(other.join_state()) {
+            HtmlContext(16, "", raw);
+        }
+        else {
+            HtmlContext(14, "", raw);
+        }
+    }
+
+    // The guard required by this branch's endpoint.
+    join_state() is int {
+        if state == 9: 9 else: if state == 10 || state == 16: 16 else: 14;
+    }
+
+    // Reject foreign roots even without interpolation, before a later tag can
+    // be mistaken for an HTML raw-text/RCDATA element.
+    check_supported(location is string) is void {
+        confirm !(state == 12 && raw == "SVG and MathML are not checked by this engine")
+            else throw TemplateFailure.unsafe(location, raw);
+    }
+
+    hidden joinable() is bool {
+        state == 2
+            || state == 9
+            || state == 14
+            || state == 16
+            || ((state == 3 || state == 10)
+            && ["checked", "disabled", "selected", "readonly", "multiple", "required", "autofocus"]
+            .contains(attribute));
+    }
+
+    // Raw-text buffers hold only a possible end-tag prefix, never arbitrary text.
+    signature() is string {
+        (if self.joinable(): 9 else: state).string() + ":" +
+            Json(if self.joinable(): "" else: attribute).string() + ":" + Json(raw).string();
+    }
+
+    // Whether loops could emit duplicate attributes.
+    in_tag() is bool {
+        ![0, 8, 11, 12, 18].contains(state);
+    }
+
+    // Complete diagnostic even when the interpolation position itself is safe.
+    unfinished() is string {
+        if state == 6
+            || state == 7: "in an unterminated quoted attribute (" + attribute + ")" else: self.place()
+            .reason();
     }
 
     // The context after text.
@@ -119,25 +212,86 @@ object HtmlContext {
             case 1 {
                 // Just after <: a tag name, /, ! (comment) or text again.
                 if c == "!" {
-                    HtmlContext(8, "", "");
+                    HtmlContext(18, "", "");
                 }
-                else if c == "/" || HtmlLetters().letter(c) {
-                    HtmlContext(2, "", raw + if c == "/": "" else: c.lower());
+                else if c == "/" {
+                    HtmlContext(19, "", "");
+                }
+                else if HtmlLetters().letter(c) {
+                    HtmlContext(2, "", c.lower());
+                }
+                else if c == "?" {
+                    HtmlContext(12, "", "processing instructions are unsupported");
                 }
                 else {
+                    HtmlContext(0, "", "").step(c);
+                }
+            }
+            case 19 {
+                if HtmlLetters().letter(c) {
+                    HtmlContext(2, "", "/" + c.lower());
+                }
+                else if c == ">" {
                     HtmlContext(0, "", "");
+                }
+                else {
+                    HtmlContext(12, "", "malformed end-tag openers are unsupported");
                 }
             }
             case 2 {
                 // The tag name; raw collects it.
-                if c == ">" {
+                if (c == ">" || space || c == "/") && ["svg", "math"].contains(raw) {
+                    HtmlContext(12, "", "SVG and MathML are not checked by this engine");
+                }
+                else if c == ">" {
                     self.closed();
                 }
-                else if space {
+                else if space || c == "/" {
                     HtmlContext(9, "", raw);
                 }
                 else {
                     HtmlContext(2, "", raw + c.lower());
+                }
+            }
+            case 18 {
+                let seen = attribute + c.lower();
+                if seen == "--" {
+                    HtmlContext(8, "", "");
+                }
+                else if c == ">" {
+                    if seen == "doctype html>": HtmlContext(0, "", "") else: HtmlContext(
+                        12,
+                        "",
+                        "only <!DOCTYPE html> declarations are supported"
+                    );
+                }
+                else {
+                    HtmlContext(18, seen, "");
+                }
+            }
+            case 12 {
+                self;
+            }
+            case 14 {
+                if c == ">" {
+                    self.closed();
+                }
+                else if space || c == "/" {
+                    HtmlContext(16, "", raw);
+                }
+                else {
+                    HtmlContext(12, "", "ambiguous continuation after conditional attributes");
+                };
+            }
+            case 16 {
+                if c == "=" {
+                    HtmlContext(12, "", "ambiguous '=' after conditional attributes");
+                }
+                else if space || c == "/" {
+                    self;
+                }
+                else {
+                    HtmlContext(9, "", raw).step(c);
                 }
             }
             case 9 {
@@ -153,7 +307,10 @@ object HtmlContext {
                 }
             }
             case 3 {
-                if c == "=" {
+                if c == "/" {
+                    HtmlContext(9, "", raw);
+                }
+                else if c == "=" {
                     HtmlContext(4, attribute, raw);
                 }
                 else if c == ">" {
@@ -168,7 +325,10 @@ object HtmlContext {
             }
             case 10 {
                 // After an attribute name, before = or the next name.
-                if c == "=" {
+                if c == "/" {
+                    HtmlContext(9, "", raw);
+                }
+                else if c == "=" {
                     HtmlContext(4, attribute, raw);
                 }
                 else if c == ">" {
@@ -216,22 +376,47 @@ object HtmlContext {
                 if c == "'": HtmlContext(9, "", raw) else: self;
             }
             case 8 {
-                // A comment or doctype runs to >.
-                if c == ">": HtmlContext(0, "", "") else: self;
-            }
-            case _ {
-                // Raw text of script or style, to its end tag.
-                let seen = attribute + c.lower();
-                let end = "</" + raw;
-                if seen.ends_with(end + ">") {
+                let seen = attribute + c;
+                if seen.ends_with("-->") || seen.ends_with("--!>") {
                     HtmlContext(0, "", "");
                 }
+                else if c == ">" {
+                    HtmlContext(12, "", "nonstandard comment termination is unsupported");
+                }
                 else {
-                    let kept = if seen.length() > end.length() + 1 {
-                        seen.slice(seen.length() - end.length() - 1, seen.length());
+                    HtmlContext(
+                        8,
+                        if seen.length() > 3: seen.slice(
+                            seen.length() - 3,
+                            seen.length()
+                        ) else: seen,
+                        ""
+                    );
+                }
+            }
+            case _ {
+                // RCDATA/raw text: retain only a prefix of the appropriate end
+                // tag. Markup-looking text is inert until that exact name ends.
+                let seen = attribute + c.lower();
+                let end = "</" + raw;
+                if raw == "script" && seen.ends_with("<!") {
+                    HtmlContext(12, "", "script escaped/double-escaped states are unsupported");
+                }
+                else if seen == end + ">" {
+                    HtmlContext(0, "", "");
+                }
+                else if attribute == end && (space || c == "/") {
+                    HtmlContext(12, "", "raw-text end tags require a plain closing '>'");
+                }
+                else {
+                    let candidates = (1..end.length() + 1).filter() -> size {
+                        seen.ends_with(end.slice(0, size));
+                    };
+                    let kept = if candidates.size() > 0 {
+                        end.slice(0, candidates[candidates.size() - 1]);
                     }
                     else {
-                        seen;
+                        "";
                     };
                     HtmlContext(11, kept, raw);
                 }
@@ -241,7 +426,13 @@ object HtmlContext {
 
     // After the > of a tag: text, or raw text in script and style.
     hidden closed() is HtmlContext {
-        if raw == "script" || raw == "style" {
+        if ["svg", "math"].contains(raw) {
+            HtmlContext(12, "", "SVG and MathML are not checked by this engine");
+        }
+        else if ["xmp", "iframe", "noembed", "noframes", "noscript", "plaintext"].contains(raw) {
+            HtmlContext(12, "", "<" + raw + "> is unsupported");
+        }
+        else if ["script", "style", "textarea", "title"].contains(raw) {
             HtmlContext(11, "", raw);
         }
         else {
@@ -276,6 +467,28 @@ object HtmlEscaped {
     // text to escape.
     HtmlEscaped(text is string) {
         self.text = text;
+    }
+
+    // Count before allocating escaped output; callers enforce the render bound.
+    length() is int {
+        text.characters().reduce(0) -> size, character {
+            let c = character.string();
+            size + (if c == "&" {
+                5;
+            }
+            else if c == "<" || c == ">" {
+                4;
+            }
+            else if c == "\"" {
+                6;
+            }
+            else if c == "'" {
+                5;
+            }
+            else {
+                1;
+            });
+        };
     }
 
     // & < > " ' as character references.
@@ -340,6 +553,9 @@ test "values land in text and quoted ordinary attributes only" {
             case HtmlPlace.attribute {
                 "attribute";
             }
+            case HtmlPlace.rcdata {
+                "rcdata";
+            }
             case HtmlPlace.refused {
                 "refused: " + verdict.reason();
             }
@@ -351,9 +567,9 @@ test "values land in text and quoted ordinary attributes only" {
         "attribute",
         "refused: in an unquoted attribute value",
         "refused: inside a tag",
-        "refused: the href attribute takes a URL or CSS, which this engine does not check",
+        "refused: the href attribute takes a URL, CSS or nested HTML, which this engine does not check",
         "refused: an event attribute (onclick) runs script",
-        "refused: the style attribute takes a URL or CSS, which this engine does not check",
+        "refused: the style attribute takes a URL, CSS or nested HTML, which this engine does not check",
         "refused: in <script>",
         "text",
         "refused: in a comment",

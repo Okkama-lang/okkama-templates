@@ -8,7 +8,7 @@ import "templates" take TemplateLibrary, TemplateMode, CompiledTemplates;
 import "engine" take TemplateLimits;
 import "failure" take TemplateFailure;
 import "representation" take Representation, Receiver, Record, Field;
-import "representation/json" take RepresentationJson;
+import "representation/json" take RepresentationJson, RepresentationJsonError;
 import "async/atomic" take Atomic;
 import "http/message" take Responding, Response;
 import "http/body" take TextBody;
@@ -221,4 +221,52 @@ test "completed replies outlive input resources and errors unwind their owner" {
         ReplyFromScope().make(Views(html: ["page": "[% name %][% absent %]"]), failed);
     };
     test.is(failed.value(), 1);
+}
+
+test "String and HTTP output and exact limit failures agree across formats" {
+    let views = Views(
+        html: ["p": "[% v %]"],
+        text: ["p": "[% v %]"],
+        limits: TemplateLimits(output: 3)
+    );
+    for [Format.html, Format.text] -> format {
+        let text = views.render_to_string("p", format, Field("v", "abc"));
+        let reply = views.render("p", format, Field("v", "abc")).response();
+        test.is(Utf8Decoded(reply.body().contained() else []).string(), text);
+        let string_failure = try {
+            views.render_to_string("p", format, Field("v", "abcd"));
+        }
+        catch failure is TemplateFailure {
+            failure.text();
+        };
+        let http_failure = try {
+            views.render("p", format, Field("v", "abcd"));
+            "accepted";
+        }
+        catch failure is TemplateFailure {
+            failure.text();
+        };
+        test.is(string_failure, "TemplateFailure.limit(\"output characters\", 3, \"p\")");
+        test.is(http_failure, string_failure);
+    }
+    let json = Views(limits: TemplateLimits(output: 7));
+    let text = json.render_to_string(Format.json, Field("a", 1));
+    let reply = json.render(Format.json, Field("a", 1)).response();
+    test.is(text, "{\"a\":1}");
+    test.is(Utf8Decoded(reply.body().contained() else []).string(), text);
+    let string_failure = try {
+        json.render_to_string(Format.json, Field("a", 12));
+    }
+    catch failure is RepresentationJsonError {
+        failure.text();
+    };
+    let http_failure = try {
+        json.render(Format.json, Field("a", 12));
+        "accepted";
+    }
+    catch failure is RepresentationJsonError {
+        failure.text();
+    };
+    test.is(string_failure, "RepresentationJsonError.output_limit");
+    test.is(http_failure, string_failure);
 }

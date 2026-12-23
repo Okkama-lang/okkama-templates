@@ -4,3 +4,6 @@ target/
 pkg/
 pkg.blade-new/
 .DS_Store
+
+# Python installer test bytecode
+__pycache__/

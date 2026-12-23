@@ -4,8 +4,10 @@ module templates/data;
 // document: a child is not described until an expression enters it. Scalars
 // are observed again on each lookup. Resource owners must outlive the render.
 
-import "representation" take Representation, Receiver, Fields, FieldReceiver, Items, ItemReceiver;
+import "representation" take Representation, Receiver, Fields, FieldReceiver, Items, ItemReceiver,
+    Scalar;
 import "json" take Json, JsonKind;
+import "representation/json" take JsonRepresentation;
 import "math/decimal" take Decimal;
 import "async/atomic" take Atomic;
 import "failure" take TemplateFailure;
@@ -32,27 +34,34 @@ object TemplateDataBudget {
 // One logical position, not a cache by domain-object identity.
 object TemplateData {
     has origin is Representation;
-    has budget is TemplateDataBudget;
+    has budget is @TemplateDataBudget;
     has indexed is Atomic<@TemplateDataValue>;
 
     // Keeps a checked representation and the render budget.
     TemplateData(origin is Representation, budget is TemplateDataBudget) {
         self.origin = origin;
-        self.budget = budget;
+        self.budget = [budget];
         let empty is @TemplateDataValue = [];
         indexed = Atomic(empty);
+    }
+
+    // Immutable JSON needs neither provider work nor a child-reference index.
+    TemplateData(json is Json) {
+        origin = JsonRepresentation(json);
+        budget = [];
+        indexed = Atomic([TemplateDataValue(json)]);
     }
 
     // Composite membership is fixed after the first successful enumeration.
     // Leaf values are not memoized. No provider-owned Fields/Items escapes its
     // callback: its immediate references are collected while the call is live.
     value() is TemplateDataValue {
-        budget.charge();
         let ready = indexed.value();
         if ready.size() > 0 {
             return ready[0];
         }
-        let receiver = DataReceiver(budget);
+        budget[0].charge();
+        let receiver = DataReceiver(budget[0]);
         origin.describe(receiver);
         let value = receiver.result();
         if value.kind() == JsonKind.object_value || value.kind() == JsonKind.array_value {
@@ -62,18 +71,32 @@ object TemplateData {
     }
 }
 
-// A single observation. Json is used for scalar arithmetic/quoting only;
-// objects and lists hold references to behaviors, not Json subtrees.
+// A single observation: behavioral containers hold indexed child references;
+// immutable JSON retains its original value and uses direct member/size access.
 object TemplateDataValue {
     has kind is JsonKind;
     has scalar is Json;
+    has text is string;
     has fields is %string:TemplateData;
     has elements is @TemplateData;
+    has json_backed is bool;
 
-    // A scalar observation; no child collection is built.
+    // An immutable Json or scalar observation; no child collection is built.
     TemplateDataValue(scalar is Json) {
         self.scalar = scalar;
+        text = "";
+        json_backed = true;
         kind = scalar.kind();
+        fields = [:];
+        elements = [];
+    }
+
+    // Retain the provider's immutable string reference, without a Json copy.
+    TemplateDataValue(text is string) {
+        self.text = text;
+        scalar = Json();
+        json_backed = false;
+        kind = JsonKind.string_value;
         fields = [:];
         elements = [];
     }
@@ -81,16 +104,20 @@ object TemplateDataValue {
     // One complete record index, preserving child behavior.
     TemplateDataValue(fields is %string:TemplateData) {
         self.fields = fields;
+        json_backed = false;
         kind = JsonKind.object_value;
         scalar = Json();
+        text = "";
         elements = [];
     }
 
     // One complete sequence index, preserving child behavior.
     TemplateDataValue(elements is @TemplateData) {
         self.elements = elements;
+        json_backed = false;
         kind = JsonKind.array_value;
         scalar = Json();
+        text = "";
         fields = [:];
     }
 
@@ -99,36 +126,64 @@ object TemplateDataValue {
         kind;
     }
 
+    // The original JSON or scalar; behavioral containers refuse conversion.
+    json() is Json {
+        if !json_backed && kind == JsonKind.string_value {
+            return Json(text);
+        }
+        confirm json_backed
+            else throw TemplateFailure.wrong_kind(
+                "",
+                "representation containers have no original Json",
+                ""
+            );
+        scalar;
+    }
+
     // The scalar payload; composite callers use member/items instead.
     scalar() is Json {
-        scalar;
+        if kind == JsonKind.string_value: self.json() else: scalar;
+    }
+
+    // Native provider strings stay native through text operations and emission.
+    text() is string {
+        if json_backed: scalar.text() else: text;
+    }
+
+    // A cheap lower bound before emission: do not convert or copy provider text
+    // that cannot fit. Other values are checked after obtaining their text.
+    minimum_output_length() is int {
+        if !json_backed && kind == JsonKind.string_value: text.length() else: 0;
     }
 
     // Whether the immediate record index contains name.
     has(name is string) is bool {
-        fields.has(name);
+        if json_backed: scalar.has(name) else: fields.has(name);
     }
 
     // The immediate child reference named by the record.
     member(name is string) is TemplateData {
-        fields[name];
+        if json_backed: TemplateData(json: scalar.get(name)) else: fields[name];
     }
 
-    // The ordered immediate child references of a sequence.
-    items() is @TemplateData {
-        elements;
+    // Allocate only the requested JSON element wrapper, after iteration checks.
+    at(index is int) is TemplateData {
+        if json_backed: TemplateData(json: scalar.at(index)) else: elements[index];
     }
 
     // The immediate container size or the string character count.
     size() is int {
-        if kind == JsonKind.object_value {
+        if json_backed && (kind == JsonKind.object_value || kind == JsonKind.array_value) {
+            scalar.size();
+        }
+        else if kind == JsonKind.object_value {
             fields.size();
         }
         else if kind == JsonKind.array_value {
             elements.size();
         }
         else if kind == JsonKind.string_value {
-            scalar.text().length();
+            self.text().length();
         }
         else {
             0;
@@ -171,7 +226,7 @@ hidden object DataReceiver does Receiver {
     }
 
     text(value is string) is void {
-        result.replace([TemplateDataValue(Json(value))]);
+        result.replace([TemplateDataValue(text: value)]);
     }
 
     bytes(value is @byte) is void {
@@ -229,4 +284,14 @@ hidden object DataItems does ItemReceiver {
     result() is @TemplateData {
         values.value();
     }
+}
+
+test "provider text observations retain native text with an allocation-free output lower bound" {
+    let value = TemplateData(Scalar("<&é"), TemplateDataBudget(1)).value();
+    test.is(value.kind(), JsonKind.string_value);
+    test.is(value.minimum_output_length(), 3);
+    test.is(value.size(), 3);
+    test.is(value.text(), "<&é");
+    test.is(value.json().text(), "<&é");
+    test.is(value.scalar().text(), "<&é");
 }

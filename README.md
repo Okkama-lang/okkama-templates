@@ -52,11 +52,25 @@ templates = { path = "../okkama-templates", version = "0.2.0" }
 
 with this repository checked out beside your project; `blade sync` installs it into `pkg/templates`.
 
-This change requires the companion `Okkama-lang/okkama` representation library.
-Until its release, use the official **0.12.1** compiler with
-`OKKAMA_STDLIB_DIR=/absolute/path/to/okkama/std` at commit
-`cd969a84bb56cf44cfe1f7f99f280f4525fa6320`. CI pins that same commit; stock 0.12.1 alone does not
-contain the new modules. No compiler changes are required.
+Requires **Okkama 0.14.0 or a 0.13 nightly** containing std `representation`.
+For a nightly toolchain (Python 3.8+ and curl are needed by the installer):
+
+```sh
+scripts/install-okkama.sh nightly linux-x86_64 "$HOME/okkama"
+export PATH="$HOME/okkama/bin:$PATH"
+```
+
+The installer selects the newest valid `okkama-nightly-YYYY-MM-DD` prerelease
+by date, ignoring drafts and malformed tags regardless of API ordering. It requires
+exactly one platform archive and one checksum; `-symbols.tar.gz` assets are excluded.
+Both asset URLs must exactly match HTTPS downloads from
+`github.com/Okkama-lang/okkama/releases/download/<tag>/<asset>`. Failed downloads,
+missing/ambiguous assets and checksum mismatches fail before installation.
+Prefixes must be absolute paths and allow only ASCII letters, digits and `/._+~-` (no spaces or shell
+metacharacters), because the upstream installer embeds the path in an uninstall script.
+Platforms are linux/macos with x86_64/aarch64; explicit versions must be numeric
+`major.minor.patch`.
+An explicit version such as `0.14.0` selects a stable release.
 
 ## Using it
 
@@ -72,10 +86,15 @@ contain the new modules. No compiler changes are required.
   Concurrent first use can compile the same library more than once; no request data enters that cache.
 - `TemplateMode.html` escapes values for HTML; `TemplateMode.text` writes them as they are, for email and reports.
 
-Template failures are `TemplateFailure` (from `pkg/templates/src/failure`): `syntax`, `missing`, `wrong_kind`, `include`, `unsafe` and `limit`, each with the
-template's name, line and column (`orders:3:5`) and, while rendering, the include trace (`orders > order`).
-Data-budget and unsupported-byte errors currently have no template location. A broken provider contract raises
-std `InvalidRepresentation`; provider errors propagate. JSON format may raise `RepresentationJsonError` or `JsonError`.
+Template failures are `TemplateFailure` (from `pkg/templates/src/failure`):
+`syntax`, `missing`, `wrong_kind`, `include`, `unsafe` and `limit`.
+Parser errors and expression failures carry a template name, line and column.
+Runtime missing/kind/include errors also carry the include trace (`orders > order`).
+Limit errors carry a bound and usually a template name or trace, without line/column;
+data-budget, byte and container-conversion failures have empty locations/traces.
+`unsafe` has a location and reason but no trace. A broken provider contract raises
+std `InvalidRepresentation`; provider errors propagate. JSON format may raise
+`RepresentationJsonError` or `JsonError`.
 
 ## Syntax
 
@@ -97,6 +116,7 @@ Values, `missing` and `null`:
 
 - A name that is not in the data is a `missing` failure when it is shown, compared or looped over; `| default(…)`
   replaces a missing, `null` or empty value (empty string, list or object). There is no silent empty string.
+- Synthetic `.size` applies only after a real root name resolves; a missing root `size` stays missing.
 - `null` cannot be shown (`| default` it). Lists and objects cannot be shown.
 - Loop, include and wrapper names are local: a binding inside never changes the caller's names, and an inner
   `FOREACH x` shadows an outer `x` only inside it.
@@ -105,14 +125,54 @@ Values, `missing` and `null`:
 
 In `TemplateMode.html` every value is escaped (`& < > " '`) and may stand only in text or in a quoted value (`"…"` or
 `'…'`) of an ordinary attribute. The position is decided at compile time from the template's own text, read in source
-order, the text of every branch included. A value anywhere else is refused with `TemplateFailure.unsafe`:
+order. Each conditional branch starts from the same context and must end in the
+same context; a missing ELSE also includes the unchanged context. A FOREACH body
+must preserve its start context (including zero iterations); loops inside start tags
+are refused because they can emit duplicate attributes. Conditional safe
+boolean attributes such as `<input [% IF on %]checked[% END %]>`,
+`<input[% IF on %] checked[% END %]>`, and
+`<option [% IF s %]selected[% END %] value="[% v %]">` are accepted.
+A boolean join must be followed by a separator or `>`; assigning `=` after that
+join is refused because a pending attribute name may differ across branches.
+Branches that both finish a quoted value can continue directly with another
+attribute, with or without trailing spaces inside the branches; no extra separator
+is required by the checker when neither branch has a pending attribute name.
+Static duplicate attributes are not deduplicated; browsers use the first value.
+A value anywhere else is refused with `TemplateFailure.unsafe`:
 
 - inside a tag or an attribute name, in an unquoted attribute value, in a comment;
 - in `<script>` or `<style>`;
 - in an event attribute (`on…`), in `style`, and in attributes that take a URL (`href`, `src`, `action`,
-  `formaction`, `srcset`, `poster`, `cite`, `data`, `background`, `xlink:href`): build such attributes in code,
+  `formaction`, `srcset`, `imagesrcset`, `poster`, `cite`, `data`, `background`, `xlink:href`,
+  `codebase`, `manifest`, `ping`), and nested HTML (`srcdoc`): build such attributes in code,
   where you can check them.
+- in any `<meta content="…">`, including refresh navigation. The checker refuses
+  interpolation in all meta content values regardless of `http-equiv`, its order,
+  or its value; static meta content and interpolated `content` on other tags remain supported.
 
+SVG and MathML roots (`<svg>` and `<math>`, case insensitive, with any attributes)
+are refused at compile time with `TemplateFailure.unsafe` and the reason
+`SVG and MathML are not checked by this engine`. This includes roots in partials,
+INCLUDE callers, WRAPPER bodies and layouts. Foreign content is unsupported until
+namespace-aware context tracking exists.
+
+`textarea` and `title` use RCDATA: markup-looking contents are inert until the
+matching end tag, and interpolations are escaped text. Interpolation inside a
+possible closing-tag prefix is refused, since even escaped text could complete it. Engine markup and
+INCLUDE/WRAPPER are refused there. Script/style use raw-text matching; even
+`<SCRIPT class="x"/>` enters raw text, as in HTML. Static script branches ending
+in the same tokenizer state are supported. Only plain `</name>` raw-text/RCDATA
+end tags are supported; end tags with whitespace or attributes are refused.
+Script `<!` escaped/double-escaped syntax is refused. The special tokenizer elements
+`xmp`, `iframe`, `noembed`, `noframes`, `noscript`, and `plaintext` are refused.
+Declarations support only `<!DOCTYPE html>` (case insensitive); comments must
+close with `-->` or `--!>`, and other `>` occurrences in comments are refused.
+Processing instructions and malformed end-tag openers are also refused.
+These restrictions produce `TemplateFailure.unsafe` with an explicit reason.
+
+Every HTML template must start and end in ordinary text context, including partials and layouts.
+An unterminated quoted attribute reports the source end location and attribute name.
+Missing entry templates report `<name>:1:1` and the requested name as their trace.
 An `INCLUDE` and a `WRAPPER` must stand in text. The HTML they render is a markup value that only the engine makes:
 `content` inside a wrapper is not escaped a second time, but it too may stand only in text, and a value called
 `content` in the data is just a string, escaped like any other. There is no raw filter and no way to mark data as
@@ -120,13 +180,39 @@ trusted markup.
 
 ## Bounds
 
-`TemplateLimits(source:, nesting:, includes:, iterations:, output:, data:, depth:)`: characters of one template's source (1 MiB),
-nesting of blocks in one template (32), depth of `INCLUDE`/`WRAPPER` (16), loop iterations of one render (100 000) and
-output characters of one render (4 MiB). Exceeding one is `TemplateFailure.limit`. An `INCLUDE` cycle is
-`TemplateFailure.include` naming the cycle. `data` bounds the total number of observations plus indexed child
-references (100 000); `depth` bounds entered representation levels (64, reported as `InvalidRepresentation`).
-The same depth and output bound apply to JSON; its member bound applies per container. Limits do not bound arbitrary
-code inside a provider. Templates and providers are application code, not a general-purpose sandbox.
+`TemplateLimits(source:, nesting:, includes:, iterations:, output:, data:, depth:)`:
+
+- `source`: characters per template, 1,048,576.
+- `nesting`: block nesting per template, 32.
+- `includes`: INCLUDE/WRAPPER depth below the entry template, 16.
+- `iterations`: total loop iterations per render, 100,000.
+- `output`: emitted characters, 4,194,304. Each WRAPPER capture is independently
+  bounded by this limit; its content counts in the caller only when the layout emits it.
+  Repeated content counts each time, discarded content only consumes its capture
+  bound, and nested captures each have a bound. HTML escaping checks the input
+  length and expanded output length before allocating the escaped string.
+  Provider strings are retained as native immutable string references; their length
+  is checked against the remaining output before emission, without converting to
+  Json or copying their contents. Explicit `TemplateValue.json()` conversion remains available.
+- `data`: shared provider describe calls plus retained immediate child references,
+  100,000. Container cache hits cost zero; repeated scalar observations cost one.
+  Engine-generated values need no provider budget. The `data: Json` overload is
+  exempt: immutable JSON already owns its tree and has no arbitrary provider work.
+  This preserves main's JSON acceptance within the iteration/output limits.
+  JSON members and sizes are read directly, without an intermediate container index.
+  JSON FOREACH walks by index and allocates each element wrapper only after the
+  iteration check; it does not allocate wrappers for the whole array.
+  An explicitly supplied `JsonRepresentation` uses provider data/depth bounds.
+- `depth`: entered Representation levels, 64 (`InvalidRepresentation.depth_limit`).
+  The direct `data: Json` overload does not apply provider depth/member bounds.
+
+All bounds must be positive. Exceeding template bounds raises `TemplateFailure.limit`;
+include cycles raise `TemplateFailure.include`. For Views' JSON serialization,
+`depth`, `data` (members **per container**, not a shared work budget), and `output`
+apply through std `RepresentationJson`; output overflow raises
+`RepresentationJsonError.output_limit`, structural overflow raises `InvalidRepresentation`.
+Limits do not bound arbitrary provider code. Templates and providers are application
+code, not a general-purpose sandbox.
 
 ## Observation and lifetime rules
 
@@ -134,7 +220,8 @@ A record is enumerated once when first entered. Only its immediate child referen
 are indexed; unused children are never described. Nested indexes are created on
 demand and discarded with the render. Scalars are read again on repeated template
 lookups; each expression uses one observation for its type check and operation.
-Membership is fixed after successful indexing, so use stable service results when
+Filtered values passed as INCLUDE/WRAPPER arguments retain the observation selected
+by the filter. Unfiltered scalar arguments remain behavioral. Membership is fixed after successful indexing, so use stable service results when
 a consistent view matters. There is no implicit transaction or scalar snapshot.
 
 A sequence is enumerated once when entered, retaining its immediate child references
@@ -143,6 +230,13 @@ This is **not an unbuffered stream**: sequence references occupy O(n) space, wit
 `data`. Element descriptions remain deferred. `Rows<T>` also defers its projection
 until the individual row's fields are needed. A sequence must deliver independent,
 stable element references, not a single mutable cursor reused for every position.
+
+`TemplateValue.json()` preserves the original Json, including containers, for
+JSON-backed values. Representation scalars return their observed Json scalar;
+Representation containers refuse conversion with
+`TemplateFailure.wrong_kind("", "representation containers have no original Json", "")`.
+Missing values return JSON null (previously an empty string); engine markup returns
+a Json string of its actual contents (previously an empty string). No behavioral container is silently converted to null.
 
 Keep owners of resource-backed representations alive until render returns. An
 `Atomic` index retains references but does not extend resource lifetime. Resources
@@ -181,6 +275,7 @@ one compiled library over two JSON data sets, then a plain-text receipt email; `
 ## Tests
 
 ```sh
+python3 -m unittest discover -s tests  # offline nightly/stable installer and checksum tests
 scripts/okkama-tests.sh    # clean Blade project, blade build and run of both examples (outputs compared), unit tests
 ```
 

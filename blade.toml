@@ -1,3 +1,4 @@
+# Requires Okkama 0.14.0 or a 0.13 nightly with std representation.
 [module]
 name = "templates"
 version = "0.2.0"
