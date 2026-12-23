@@ -1,60 +1,21 @@
 module templates/value;
 
-// What templates compute with: JSON values from the data, text, numbers and
+// What templates compute with: observations of representations, text, numbers and
 // booleans from literals and comparisons, and markup that only the engine
 // makes (an INCLUDE's or a WRAPPER's rendered HTML).
 
 import "json" take Json, JsonKind;
 import "compare" take Order;
-
-// Where in which template something is.
-object TemplateLocation {
-    has name is string;
-    has line, column is int;
-
-    // line and column (from 1) of template name.
-    TemplateLocation(name is string, line is int, column is int) {
-        self.name = name;
-        self.line = line;
-        self.column = column;
-    }
-
-    // The same place offset columns to the right.
-    shifted(offset is int) is TemplateLocation {
-        TemplateLocation(name, line, column + offset);
-    }
-
-    // `page:3:14`.
-    text() is string {
-        name + ":" + line.string() + ":" + column.string();
-    }
-}
-
-// Why a template did not compile or render: what, where, and the includes
-// that led there (`page > order_list > item`).
-enum TemplateFailure is Error = (
-    // The template text is not valid: an unknown directive, a bad expression,
-    // an END too many or too few.
-    syntax(location is string, message is string),
-    // A value the template asked for is not in the data.
-    missing(location is string, path is string, trace is string),
-    // A value of the wrong kind: a condition that is not true or false, a
-    // comparison of a number with text, a loop over something not a list.
-    wrong_kind(location is string, message is string, trace is string),
-    // An INCLUDE or WRAPPER of a name the library does not have, or a cycle.
-    include(location is string, message is string, trace is string),
-    // A value placed where HTML mode cannot escape it safely.
-    unsafe(location is string, message is string),
-    // A configured bound was exceeded.
-    limit(what is string, bound is int, trace is string)
-);
+import "async/atomic" take Atomic;
+import "failure" take TemplateFailure;
+import "data" take TemplateData, TemplateDataValue;
 
 // What a value is.
 enum TemplateValueKind = (
     // Nothing at the path asked for.
     missing,
-    // A JSON value of the data or a literal.
-    json,
+    // A lazily observed value of the data or a literal.
+    data,
     // HTML the engine rendered.
     markup
 );
@@ -62,31 +23,98 @@ enum TemplateValueKind = (
 // One value.
 object TemplateValue {
     has kind is TemplateValueKind;
-    has json is Json;
+    has origin is TemplateData;
+    has observation is Atomic<@TemplateDataValue>;
     has markup is string;
     has path is string;
 
     // A value of the data or of a literal.
     TemplateValue(json is Json) {
-        kind = TemplateValueKind.json;
-        self.json = json;
+        let empty is @TemplateDataValue = [];
+        observation = Atomic(empty);
+        kind = TemplateValueKind.data;
+        origin = TemplateData(json: json);
         markup = "";
         path = "";
     }
 
+    // Engine-transformed text also stays native until explicit Json conversion.
+    TemplateValue(observed is TemplateDataValue) {
+        observation = Atomic([observed]);
+        kind = TemplateValueKind.data;
+        origin = TemplateData(json: Json());
+        markup = "";
+        path = "";
+    }
+
+    // A borrowed, lazily observed position in the current render.
+    TemplateValue(data is TemplateData) {
+        let empty is @TemplateDataValue = [];
+        observation = Atomic(empty);
+        kind = TemplateValueKind.data;
+        origin = data;
+        markup = "";
+        path = "";
+    }
+
+    // Preserve a filter-selected observation; unobserved bindings stay behavioral.
+    fresh() is TemplateValue {
+        if kind == TemplateValueKind.data {
+            let ready = observation.value();
+            if ready.size() > 0: self else: TemplateValue(origin);
+        }
+        else {
+            self;
+        }
+    }
+
+    // One observation for this expression's type check and use.
+    data() is TemplateDataValue {
+        let ready = observation.value();
+        if ready.size() > 0 {
+            return ready[0];
+        }
+        let observed = origin.value();
+        observation.replace([observed]);
+        observed;
+    }
+
+    // Ordinary members win over the size pseudo-property.
+    member(name is string, path is string, synthetic is bool = true) is TemplateValue {
+        if kind != TemplateValueKind.data {
+            return TemplateValue(missing: path);
+        }
+        let value = self.data();
+        if value.kind() == JsonKind.object_value && value.has(name) {
+            return TemplateValue(value.member(name));
+        }
+        if synthetic
+            && name == "size"
+            && (value.kind() == JsonKind.object_value
+            || value.kind() == JsonKind.array_value
+            || value.kind() == JsonKind.string_value) {
+            return TemplateValue(Json(value.size()));
+        }
+        TemplateValue(missing: path);
+    }
+
     // Rendered HTML the engine made; never made from data.
     TemplateValue(markup is string, made is bool) {
+        let empty is @TemplateDataValue = [];
+        observation = Atomic(empty);
         confirm made else throw TemplateFailure.unsafe("", "markup is made by the engine only");
         kind = TemplateValueKind.markup;
-        json = Json("");
+        origin = TemplateData(json: Json());
         self.markup = markup;
         path = "";
     }
 
     // Nothing at path.
     TemplateValue(missing is string) {
+        let empty is @TemplateDataValue = [];
+        observation = Atomic(empty);
         kind = TemplateValueKind.missing;
-        json = Json("");
+        origin = TemplateData(json: Json());
         markup = "";
         path = missing;
     }
@@ -106,7 +134,7 @@ object TemplateValue {
 
     // The JSON value; for markup, its text.
     json() is Json {
-        json;
+        if kind == TemplateValueKind.markup: Json(markup) else: self.data().json();
     }
 
     // The engine-made markup.
@@ -123,18 +151,18 @@ object TemplateValue {
         if kind == TemplateValueKind.markup {
             return markup == "";
         }
-        match json.kind() {
+        match self.data().kind() {
             case JsonKind.null_value {
                 true;
             }
             case JsonKind.string_value {
-                json.text() == "";
+                self.data().size() == 0;
             }
             case JsonKind.array_value {
-                json.size() == 0;
+                self.data().size() == 0;
             }
             case JsonKind.object_value {
-                json.size() == 0;
+                self.data().size() == 0;
             }
             case _ {
                 false;
@@ -147,15 +175,15 @@ object TemplateValue {
         if kind == TemplateValueKind.markup {
             return TemplateShown(text: markup, reason: "");
         }
-        match json.kind() {
+        match self.data().kind() {
             case JsonKind.string_value {
-                TemplateShown(text: json.text(), reason: "");
+                TemplateShown(text: self.data().text(), reason: "");
             }
             case JsonKind.number_value {
-                TemplateShown(text: json.string(), reason: "");
+                TemplateShown(text: self.json().string(), reason: "");
             }
             case JsonKind.boolean_value {
-                TemplateShown(text: if json.boolean(): "true" else: "false", reason: "");
+                TemplateShown(text: if self.json().boolean(): "true" else: "false", reason: "");
             }
             case JsonKind.null_value {
                 TemplateShown(text: "", reason: "null cannot be shown; use | default");
@@ -171,21 +199,27 @@ object TemplateValue {
 
     // Equal: the same kind and the same value; "" when comparable, else why not.
     equal(other is TemplateValue) is TemplateComparison {
-        let left = json.kind();
-        let right = other.json().kind();
-        if self.plain() && (other::Spec::kind == TemplateValueKind.json) && left == right {
+        let left = self.data().kind();
+        let right = other.data().kind();
+        if self.plain() && (other::Spec::kind == TemplateValueKind.data) && left == right {
             let same = match left {
                 case JsonKind.string_value {
-                    json.text() == other.json().text();
+                    self.data().text() == other.data().text();
                 }
                 case JsonKind.number_value {
-                    json.number().order(other.json().number()) == Order.equal;
+                    self.json().number().order(other.json().number()) == Order.equal;
                 }
                 case JsonKind.boolean_value {
-                    json.boolean() == other.json().boolean();
+                    self.json().boolean() == other.json().boolean();
+                }
+                case JsonKind.null_value {
+                    true;
                 }
                 case _ {
-                    true;
+                    return TemplateComparison(
+                        order: 1,
+                        reason: "lists and records cannot be compared"
+                    );
                 }
             };
             return TemplateComparison(order: if same: 0 else: 1, reason: "");
@@ -198,27 +232,27 @@ object TemplateValue {
 
     // Ordered: numbers by value, strings by code points.
     ordered(other is TemplateValue) is TemplateComparison {
-        let left = json.kind();
-        let right = other.json().kind();
+        let left = self.data().kind();
+        let right = other.data().kind();
         if self.plain()
-            && (other::Spec::kind == TemplateValueKind.json)
+            && (other::Spec::kind == TemplateValueKind.data)
             && left == right
             && left == JsonKind.number_value {
-            let order = json.number().order(other.json().number());
+            let order = self.json().number().order(other.json().number());
             return TemplateComparison(order: TemplateOrder(order).sign(), reason: "");
         }
         if self.plain()
-            && (other::Spec::kind == TemplateValueKind.json)
+            && (other::Spec::kind == TemplateValueKind.data)
             && left == right
             && left == JsonKind.string_value {
-            let order = json.text().order(other.json().text());
+            let order = self.data().text().order(other.data().text());
             return TemplateComparison(order: TemplateOrder(order).sign(), reason: "");
         }
         TemplateComparison(order: 0, reason: "only two numbers or two strings are ordered")
     }
 
     hidden plain() is bool {
-        kind == TemplateValueKind.json;
+        kind == TemplateValueKind.data;
     }
 }
 

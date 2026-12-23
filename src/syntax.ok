@@ -12,7 +12,7 @@ module templates/syntax;
 import "json" take Json, ParsedJson;
 import "async/atomic" take Atomic;
 import "math/decimal" take Decimal;
-import "value" take TemplateFailure, TemplateLocation;
+import "failure" take TemplateFailure, TemplateLocation;
 import "html" take HtmlContext, HtmlPlace;
 import "engine" take TemplateExpression, TemplateNode, TemplateBody, TemplateLiteral,
     TemplateLookup, TemplateOperation, TemplateText, TemplateOutput, TemplateBranch, TemplateIf,
@@ -55,7 +55,12 @@ object TemplateSource {
             pieces: pieces,
             html: html,
             limits: limits,
-            names: names
+            names: names,
+            eof: TemplateLocation(
+                name,
+                TemplateCount(text).lines() + 1,
+                TemplateCount(text).column(1)
+            )
         );
         TemplateBody(name, parser.whole());
     }
@@ -387,14 +392,17 @@ hidden object TemplateParser {
     has names is @string;
     has at is Atomic<int>;
     has context is Atomic<HtmlContext>;
+    has eof is TemplateLocation;
 
     TemplateParser(
         name is string,
         pieces is @TemplatePiece,
         html is bool,
         limits is TemplateLimits,
-        names is @string
+        names is @string,
+        eof is TemplateLocation
     ) {
+        self.eof = eof;
         self.name = name;
         self.pieces = pieces;
         self.html = html;
@@ -412,6 +420,7 @@ hidden object TemplateParser {
                 block.location().text(),
                 block.end() + " without a block to close"
             );
+        self.text_only(eof, "the end of a template");
         block.nodes();
     }
 
@@ -428,7 +437,8 @@ hidden object TemplateParser {
                     nodes: nodes.value(),
                     end: "",
                     tokens: [],
-                    location: TemplateLocation(name, 0, 0)
+                    location: if pieces.size() > 0: pieces[pieces.size() - 1]
+                        .location() else: TemplateLocation(name, 1, 1)
                 );
             }
             let piece = pieces[here];
@@ -436,6 +446,9 @@ hidden object TemplateParser {
             if !piece.directive() {
                 if piece.text() != "" {
                     context.replace(context.value().after(piece.text()));
+                    if html {
+                        context.value().check_supported(piece.location().text());
+                    }
                     let text is @TemplateNode = [TemplateText(piece.text())];
                     nodes.replace(nodes.value() + text);
                 }
@@ -479,9 +492,17 @@ hidden object TemplateParser {
                 tokens: tokens.slice(3, tokens.size()),
                 location: location
             ).whole();
+            let start = context.value();
+            confirm !html || !start.in_tag()
+                else throw TemplateFailure.unsafe(
+                    location.text(),
+                    "FOREACH inside a tag may emit duplicate attributes"
+                );
             let body = self.block(depth + 1);
             confirm body.end() == "END"
                 else throw TemplateFailure.syntax(location.text(), "FOREACH without END");
+            self.join(start, location);
+            context.replace(start.canonical());
             return TemplateForeach(
                 name: tokens[1].text(),
                 list: list,
@@ -586,6 +607,9 @@ hidden object TemplateParser {
         let branches = Atomic(empty);
         let current = Atomic(tokens);
         let place = Atomic(location);
+        let start = context.value();
+        let no_ends is @HtmlContext = [];
+        let ends = Atomic(no_ends);
         loop {
             let head = current.value();
             let condition is @TemplateExpression = if head[0].text() == "ELSE" {
@@ -609,11 +633,21 @@ hidden object TemplateParser {
                     ).whole()
                 ];
             };
+            context.replace(start);
             let body = self.block(depth + 1);
+            ends.replace(ends.value() + [context.value()]);
             branches.replace(
                 branches.value() + [TemplateBranch(condition: condition, body: body.nodes())]
             );
             if body.end() == "END" {
+                let expected = if head[0].text() == "ELSE": ends.value()[0] else: start;
+                let merged = Atomic(expected);
+                for ends.value() -> end {
+                    context.replace(end);
+                    self.join(expected, location);
+                    merged.replace(merged.value().joined(end));
+                }
+                context.replace(merged.value().canonical());
                 return TemplateIf(branches: branches.value(), location: location);
             }
             confirm body.end() != ""
@@ -628,13 +662,21 @@ hidden object TemplateParser {
         }
     }
 
+    hidden join(expected is HtmlContext, location is TemplateLocation) is void {
+        confirm !html || context.value().same(expected)
+            else throw TemplateFailure.unsafe(
+                location.text(),
+                "branches must end in the same HTML context"
+            );
+    }
+
     hidden text_only(location is TemplateLocation, what is string) is void {
         if html {
             let verdict = context.value().place();
             confirm verdict.place() == HtmlPlace.text
                 else throw TemplateFailure.unsafe(
                     location.text(),
-                    what + " must stand in text, not " + verdict.reason()
+                    what + " must stand in text, not " + context.value().unfinished()
                 );
         }
     }

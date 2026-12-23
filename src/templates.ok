@@ -1,7 +1,7 @@
 module templates;
 
 // Templates in the style of Template Toolkit 2 for HTML pages, email and
-// reports: compiled once, rendered with read-only JSON data, composed only
+// reports: compiled once, rendered with behavioral representations or existing JSON, composed only
 // from a library of named templates.
 //
 //     let library = TemplateLibrary(
@@ -15,13 +15,22 @@ module templates;
 //     library.render(name: "orders", data: ParsedJson(text).root());
 //
 // The library is the only place templates come from: there is no file, no
-// network, no call into application objects, no plugin and no code. Every
+// network, no arbitrary method dispatch, plugin or template code execution. Only explicit
+// Representation capabilities are invoked when data is requested. Every
 // template is compiled when compiled() is called, so a syntax error, an
 // unknown INCLUDE and an unsafe HTML position surface before any render.
 // See the README for the syntax and how it differs from Template Toolkit.
 
-import "json" take Json, ParsedJson;
-import "value" take TemplateFailure;
+import "json" take Json, JsonField, ParsedJson;
+import "representation" take Representation, Receiver, Fields, FieldReceiver, Record, Field, Rows,
+    Sequence, InvalidRepresentation, Items, ItemReceiver, Scalar, Null;
+import "async/atomic" take Atomic;
+import "math/decimal" take Decimal;
+import "representation/json" take JsonRepresentation;
+import "representation/checked" take CheckedRepresentation;
+import "data" take TemplateData, TemplateDataBudget;
+import "failure" take TemplateFailure;
+import "value" take TemplateValue;
 import "engine" take TemplateLimits, TemplateBody, TemplateRun, TemplateScope;
 import "syntax" take TemplateSource;
 
@@ -82,13 +91,31 @@ object CompiledTemplates {
         self.limits = limits;
     }
 
-    // The output of the template called name over data; TemplateFailure
-    // with the template, line, column and include trace when it fails.
+    // Compatibility: an existing Json is adapted without a string round trip.
     render(name is string, data is Json) is string {
         confirm bodies.has(name)
-            else throw TemplateFailure.include("", "no template named " + name, "");
+            else throw TemplateFailure.include(name + ":1:1", "no template named " + name, name);
         let run = TemplateRun(bodies: bodies, html: html, limits: limits);
-        bodies[name].render(TemplateScope(data), run, name);
+        bodies[name].render(TemplateScope(TemplateData(json: data)), run, name);
+    }
+
+    // Convenient context composition; no page class or receiver plumbing.
+    render(name is string, fields is ...Field) is string {
+        let given is @Field = fields...;
+        self.render(name: name, data: Record(given));
+    }
+
+    // A fresh, bounded set of indexes per render. Only referenced containers
+    // are entered. Callers keep resource owners alive until this returns.
+    render(name is string, data is Representation) is string {
+        confirm bodies.has(name)
+            else throw TemplateFailure.include(name + ":1:1", "no template named " + name, name);
+        let run = TemplateRun(bodies: bodies, html: html, limits: limits);
+        let root = TemplateData(
+            CheckedRepresentation(data, limits::Bounds::depth, limits::Bounds::data),
+            TemplateDataBudget(limits::Bounds::data)
+        );
+        bodies[name].render(TemplateScope(root), run, name);
     }
 }
 
@@ -240,7 +267,7 @@ test "HTML mode escapes values in text and quoted attributes and refuses the res
         Tried(sources: ["t": source]).render("t", "{}");
     };
     test.is(refusals, [
-        "unsafe t:1:10 a value the href attribute takes a URL or CSS, which this engine does not check",
+        "unsafe t:1:10 a value the href attribute takes a URL, CSS or nested HTML, which this engine does not check",
         "unsafe t:1:10 a value in an unquoted attribute value",
         "unsafe t:1:18 a value in <script>",
         "unsafe t:1:13 a value an event attribute (onclick) runs script",
@@ -348,4 +375,866 @@ test "a compiled library renders many data sets; chomping removes line breaks" {
         "<ul><li>1</li><li>2</li></ul>"
     );
     test.is(library.render(name: "t", data: ParsedJson("{\"xs\":[]}").root()), "<ul></ul>");
+}
+
+hidden object Unvisited does Representation {
+    Unvisited();
+
+    describe(output is Receiver) is void {
+        throw TemplateFailure.wrong_kind("", "unvisited", "");
+    }
+}
+
+hidden object CurrentNumber does Representation {
+    has calls is Atomic<int>;
+
+    CurrentNumber(calls is Atomic<int>) {
+        self.calls = calls;
+    }
+
+    describe(output is Receiver) is void {
+        calls.replace(calls.value() + 1);
+        output.integer(calls.value());
+    }
+}
+
+hidden object CountedRecord does Representation, Fields {
+    has calls is Atomic<int>;
+    has fields is @Field;
+
+    CountedRecord(calls is Atomic<int>, fields is @Field) {
+        self.calls = calls;
+        self.fields = fields;
+    }
+
+    describe(output is Receiver) is void {
+        output.record(self);
+    }
+
+    fields(output is FieldReceiver) is void {
+        calls.replace(calls.value() + 1);
+        for fields -> field {
+            field.describe(output);
+        }
+    }
+}
+
+hidden object CyclicRecord does Representation, Fields {
+    CyclicRecord();
+
+    describe(output is Receiver) is void {
+        output.record(self);
+    }
+
+    fields(output is FieldReceiver) is void {
+        output.field("again", self);
+    }
+}
+
+test "behavioral records are indexed once and unused descendants stay lazy" {
+    let root_reads = Atomic(0);
+    let child_reads = Atomic(0);
+    let scalar_reads = Atomic(0);
+    let root = CountedRecord(root_reads, [
+        Field("a", CurrentNumber(scalar_reads)),
+        Field("child", CountedRecord(child_reads, [Field("b", "B"), Field("unused", Unvisited())])),
+        Field("never", Unvisited())
+    ]);
+    let templates = TemplateLibrary(
+        sources: ["page": "[% a %]/[% child.b %]/[% a %]/[% child.absent | default('x') %]"],
+        mode: TemplateMode.text
+    ).compiled();
+    test.is(templates.render("page", root), "1/B/2/x");
+    test.is(root_reads.value(), 1);
+    test.is(child_reads.value(), 1);
+    test.is(scalar_reads.value(), 2);
+    test.is(templates.render("page", root), "3/B/4/x");
+    test.is(root_reads.value(), 2);
+    test.is(child_reads.value(), 2);
+}
+
+test "Rows size keeps projections deferred and loops reuse immediate references" {
+    let projections = Atomic(0);
+    let rows = Rows([10, 20], (n is int) is @Field {
+        projections.replace(projections.value() + 1);
+        [Field("n", n)];
+    });
+    let templates = TemplateLibrary(
+        sources: [
+            "size": "[% rows.size %]",
+            "loop": "[% rows.size %]:[% FOREACH row IN rows %][% loop.index %]/[% loop.count %]/[% loop.first %]/[% loop.last %]/[% loop.size %]=[% row.n %];[% END %]|[% FOREACH row IN rows %][% row.n %];[% END %]"
+        ],
+        mode: TemplateMode.text
+    ).compiled();
+    test.is(templates.render("size", Field("rows", rows)), "2");
+    test.is(projections.value(), 0);
+    test.is(
+        templates.render("loop", Field("rows", rows)),
+        "2:0/1/true/false/2=10;1/2/false/true/2=20;|10;20;"
+    );
+    test.is(projections.value(), 2);
+}
+
+test "separate positions have separate indexes even for the same provider" {
+    let reads = Atomic(0);
+    let shared = CountedRecord(reads, [Field("n", "x")]);
+    let templates = TemplateLibrary(
+        sources: ["p": "[% a.n %][% b.n %][% a.n %]"],
+        mode: TemplateMode.text
+    ).compiled();
+    test.is(templates.render("p", Field("a", shared), Field("b", shared)), "xxx");
+    test.is(reads.value(), 2);
+}
+
+test "representation scalars retain exact comparisons and containers cannot compare" {
+    let templates = TemplateLibrary(
+        sources: [
+            "p": "[% IF big == 9007199254740993 AND money > 12.34 %][% big %]|[% money %][% END %]",
+            "bad": "[% left == right %]"
+        ],
+        mode: TemplateMode.text
+    ).compiled();
+    test.is(
+        templates.render("p", Field("big", 9007199254740993), Field("money", Decimal("12.35"))),
+        "9007199254740993|12.35"
+    );
+    test.throws(TemplateFailure) {
+        templates.render("bad", Field("left", Record()), Field("right", Record()));
+    };
+    test.throws(TemplateFailure) {
+        templates.render("bad", Field("left", Sequence()), Field("right", Sequence()));
+    };
+}
+
+test "duplicate fields, data budget, recursive depth and raw bytes are refused" {
+    let templates = TemplateLibrary(
+        sources: ["p": "[% a %]", "deep": "[% again.again.again %]"],
+        mode: TemplateMode.text,
+        limits: TemplateLimits(data: 5, depth: 3)
+    ).compiled();
+    test.throws(InvalidRepresentation) {
+        templates.render("p", Field("a", 1), Field("a", 2));
+    };
+    test.throws(TemplateFailure) {
+        templates.render(
+            "p",
+            Field("a", 1),
+            Field("b", 2),
+            Field("c", 3),
+            Field("d", 4),
+            Field("e", 5)
+        );
+    };
+    let deep = TemplateLibrary(
+        sources: ["p": "[% again.again.again %]"],
+        mode: TemplateMode.text,
+        limits: TemplateLimits(depth: 3)
+    ).compiled();
+    test.throws(InvalidRepresentation) {
+        deep.render("p", CyclicRecord());
+    };
+    test.throws(TemplateFailure) {
+        templates.render("p", Field("a", [1.byte()]));
+    };
+}
+
+test "representation data uses the existing HTML checker and include scope" {
+    let templates = TemplateLibrary(
+        sources: [
+            "page": "[% WRAPPER layout %][% INCLUDE item user=profile %][% END %]",
+            "layout": "<main>[% content %]</main>",
+            "item": "<b title=\"[% user.name %]\">[% user.name %]</b>"
+        ],
+        mode: TemplateMode.html
+    ).compiled();
+    test.is(
+        templates.render("page", Field("profile", Record(Field("name", "<&\"")))),
+        "<main><b title=\"&lt;&amp;&quot;\">&lt;&amp;&quot;</b></main>"
+    );
+}
+
+hidden object ChangingText does Representation {
+    has calls is Atomic<int>;
+
+    ChangingText(calls is Atomic<int>) {
+        self.calls = calls;
+    }
+
+    describe(output is Receiver) is void {
+        calls.replace(calls.value() + 1);
+        if calls.value() == 1 {
+            output.text("Ada");
+        }
+        else {
+            output.null_value();
+        }
+    }
+}
+
+hidden object OnceItems does Representation, Items {
+    has calls is Atomic<int>;
+
+    OnceItems(calls is Atomic<int>) {
+        self.calls = calls;
+    }
+
+    describe(output is Receiver) is void {
+        output.sequence(self);
+    }
+
+    items(output is ItemReceiver) is void {
+        calls.replace(calls.value() + 1);
+        confirm calls.value() == 1
+            else throw TemplateFailure.wrong_kind("", "enumerated twice", "");
+        output.item(Scalar(7));
+    }
+}
+
+test "root synthetic names remain missing but real root names win" {
+    let templates = TemplateLibrary(
+        sources: ["p": "[% size | default('unknown') %]/[% a.size %]"],
+        mode: TemplateMode.text
+    ).compiled();
+    test.is(templates.render("p", ParsedJson("{\"a\":\"x\"}").root()), "unknown/1");
+    test.is(templates.render("p", Field("a", "x")), "unknown/1");
+    test.is(templates.render("p", Field("a", "x"), Field("size", 9)), "9/1");
+}
+
+test "JSON loops retain the existing default limits and size is direct" {
+    let numbers = (0..50000).map() -> n {
+        Json(n);
+    };
+    let templates = TemplateLibrary(
+        sources: ["p": "[% FOREACH x IN xs %][% x %][% END %]"],
+        mode: TemplateMode.text
+    ).compiled();
+    let expected = (0..50000).map() -> n {
+        n.string();
+    }.join("");
+    test.is(templates.render("p", Json(JsonField("xs", Json(items: numbers)))), expected);
+    let size = TemplateLibrary(
+        sources: ["p": "[% xs.size %]"],
+        mode: TemplateMode.text,
+        limits: TemplateLimits(data: 1)
+    ).compiled();
+    test.is(size.render("p", Json(JsonField("xs", Json(items: numbers)))), "50000");
+}
+
+test "provider budget charges misses and references exactly and metadata is free" {
+    let render = (budget is int) is string {
+        try {
+            TemplateLibrary(
+                sources: ["p": "[% a %][% a %]"],
+                mode: TemplateMode.text,
+                limits: TemplateLimits(data: budget)
+            ).compiled().render("p", Field("a", 1));
+        }
+        catch failure is TemplateFailure {
+            failure.text();
+        };
+    };
+    test.is(render(4), "11");
+    test.is(render(3), "TemplateFailure.limit(\"data observations and references\", 3, \"\")");
+    let reads = Atomic(0);
+    let templates = TemplateLibrary(
+        sources: [
+            "p": "[% FOREACH x IN xs %][% loop.index %]/[% loop.count %]/[% loop.first %]/[% loop.last %]/[% loop.size %][% END %]|[% xs.size %]"
+        ],
+        mode: TemplateMode.text,
+        limits: TemplateLimits(data: 4)
+    ).compiled();
+    test.is(templates.render("p", Field("xs", OnceItems(reads))), "0/1/true/true/1|1");
+    test.is(reads.value(), 1);
+}
+
+test "filtered include arguments keep the selected observation" {
+    let reads = Atomic(0);
+    let templates = TemplateLibrary(
+        sources: [
+            "p": "[% INCLUDE item label=x | default('guest') %]",
+            "item": "[% label %]/[% label %]"
+        ],
+        mode: TemplateMode.text
+    ).compiled();
+    test.is(templates.render("p", Field("x", ChangingText(reads))), "Ada/Ada");
+    test.is(reads.value(), 1);
+}
+
+test "json preserves original containers and refuses behavioral containers explicitly" {
+    let array = Json(items: [Json(1)]);
+    let record = Json(JsonField("a", array));
+    test.is(TemplateValue(array).json().string(), "[1]");
+    test.is(TemplateValue(record).json().string(), "{\"a\":[1]}");
+    let value = TemplateValue(TemplateData(CheckedRepresentation(Record()), TemplateDataBudget(1)));
+    let failure = try {
+        value.json().string();
+    }
+    catch error is TemplateFailure {
+        error.text();
+    };
+    test.is(
+        failure,
+        "TemplateFailure.wrong_kind(\"\", \"representation containers have no original Json\", \"\")"
+    );
+}
+
+test "wrapper output counts final emission once and still refuses overflow" {
+    let render = (limit is int) is string {
+        try {
+            TemplateLibrary(
+                sources: ["p": "[% WRAPPER layout %]abc[% END %]", "layout": "[% content %]"],
+                mode: TemplateMode.html,
+                limits: TemplateLimits(output: limit)
+            ).compiled().render("p", Json());
+        }
+        catch failure is TemplateFailure {
+            failure.text();
+        };
+    };
+    test.is(render(3), "abc");
+    test.is(
+        TemplateLibrary(
+            sources: ["p": "a[% WRAPPER layout %]bc[% END %]", "layout": "[% content %]"],
+            mode: TemplateMode.text,
+            limits: TemplateLimits(output: 3)
+        ).compiled().render("p", Json()),
+        "abc"
+    );
+    test.is(render(2), "TemplateFailure.limit(\"output characters\", 2, \"p\")");
+}
+
+test "HTML branches nested documents and unbalanced partials refuse exact unsafe cases" {
+    let refused = (sources is %string:string) is string {
+        try {
+            TemplateLibrary(sources: sources, mode: TemplateMode.html).compiled();
+            "accepted";
+        }
+        catch failure is TemplateFailure {
+            match failure {
+                case TemplateFailure.unsafe(_at, reason) {
+                    reason;
+                }
+                case _ {
+                    failure.text();
+                }
+            };
+        };
+    };
+    test.is(
+        refused(["p": "<a [% IF link %]href[% ELSE %]title[% END %]=\"[% v %]\">"]),
+        "branches must end in the same HTML context"
+    );
+    test.is(
+        refused(["p": "[% FOREACH x IN xs %]<script>[% END %]"]),
+        "branches must end in the same HTML context"
+    );
+    test.is(
+        refused(["p": "<iframe srcdoc=\"[% v %]\"></iframe>"]),
+        "a value the srcdoc attribute takes a URL, CSS or nested HTML, which this engine does not check"
+    );
+    test.is(
+        refused(["p": "[% INCLUDE item %][% v %]", "item": "<script>"]),
+        "the end of a template must stand in text, not in <script>"
+    );
+    test.is(
+        refused(["p": "[% WRAPPER item %]x[% END %]", "item": "<script>[% content %]"]),
+        "a value in <script>"
+    );
+    test.is(
+        refused(["p": "<a [% IF on %]checked[% ELSE %][% END %]href=\"[% v %]\">"]),
+        "a value unsupported HTML tokenizer construct: ambiguous continuation after conditional attributes"
+    );
+    test.is(
+        refused(
+            ["p": "<a [% IF on %]href[% ELSIF other %]title[% ELSE %]title[% END %]=\"[% v %]\">"]
+        ),
+        "branches must end in the same HTML context"
+    );
+    let good = TemplateLibrary(
+        sources: ["p": "<input [% IF on %]checked[% END %]>"],
+        mode: TemplateMode.html
+    ).compiled();
+    test.is(good.render("p", Field("on", true)), "<input checked>");
+    test.is(good.render("p", Field("on", false)), "<input >");
+}
+
+test "explicit Null compares as null while an absent field stays missing" {
+    let templates = TemplateLibrary(
+        sources: [
+            "p": "[% IF a == null %]null[% END %]/[% absent | default('missing') %]",
+            "bad": "[% absent == null %]"
+        ],
+        mode: TemplateMode.text
+    ).compiled();
+    test.is(templates.render("p", Field("a", Null())), "null/missing");
+    let failure = try {
+        templates.render("bad", Field("a", Null()));
+    }
+    catch error is TemplateFailure {
+        error.text();
+    };
+    test.is(failure, "TemplateFailure.missing(\"bad:1:1\", \"absent\", \"bad\")");
+}
+
+test "container comparisons refuse equality and inequality with the exact case" {
+    for ["==", "!="] -> operator {
+        let templates = TemplateLibrary(
+            sources: ["p": "[% a " + operator + " b %]"],
+            mode: TemplateMode.text
+        ).compiled();
+        let expected = "TemplateFailure.wrong_kind(\"p:1:1\", \"lists and records cannot be compared\", \"p\")";
+        let records = try {
+            templates.render("p", Field("a", Record()), Field("b", Record()));
+        }
+        catch failure is TemplateFailure {
+            failure.text();
+        };
+        let lists = try {
+            templates.render("p", Field("a", Sequence()), Field("b", Sequence()));
+        }
+        catch failure is TemplateFailure {
+            failure.text();
+        };
+        let json = try {
+            templates.render("p", ParsedJson("{\"a\":[],\"b\":[]}").root());
+        }
+        catch failure is TemplateFailure {
+            failure.text();
+        };
+        test.is(records, expected);
+        test.is(lists, expected);
+        test.is(json, expected);
+    }
+}
+
+hidden object MalformedFields does Representation, Fields {
+    MalformedFields();
+
+    describe(output is Receiver) is void {
+        output.record(self);
+    }
+
+    fields(output is FieldReceiver) is void {
+        output.field("a", Scalar(1));
+        output.field("a", Scalar(2));
+    }
+}
+
+test "checked delivery rejects a custom duplicate-field provider" {
+    let templates = TemplateLibrary(sources: ["p": "[% a %]"], mode: TemplateMode.text).compiled();
+    test.throws(InvalidRepresentation) {
+        templates.render("p", MalformedFields());
+    };
+}
+
+test "explicit JsonRepresentation is bounded while direct JSON remains exempt" {
+    let json = ParsedJson("{\"a\":{\"b\":{\"c\":1}}}").root();
+    let data_bound = TemplateLibrary(
+        sources: ["p": "[% a.b.c %]"],
+        mode: TemplateMode.text,
+        limits: TemplateLimits(data: 1)
+    ).compiled();
+    let depth_bound = TemplateLibrary(
+        sources: ["p": "[% a.b.c %]"],
+        mode: TemplateMode.text,
+        limits: TemplateLimits(depth: 1)
+    ).compiled();
+    test.is(data_bound.render("p", json), "1");
+    test.is(depth_bound.render("p", json), "1");
+    test.throws(TemplateFailure) {
+        data_bound.render("p", JsonRepresentation(json));
+    };
+    test.throws(InvalidRepresentation) {
+        depth_bound.render("p", JsonRepresentation(json));
+    };
+}
+
+test "default fallback include arguments retain a single selected observation" {
+    let reads = Atomic(0);
+    let templates = TemplateLibrary(
+        sources: [
+            "p": "[% INCLUDE item label=absent | default(x) %]",
+            "item": "[% label %]/[% label %]"
+        ],
+        mode: TemplateMode.text
+    ).compiled();
+    test.is(templates.render("p", Field("x", ChangingText(reads))), "Ada/Ada");
+    test.is(reads.value(), 1);
+}
+
+test "HTML tokenizer joins preserve boolean names and reject ambiguous continuations" {
+    for [
+        "<input [% IF b %]checked[% ELSE %]disabled[% END %]=\">\" onclick=\"[% v %]\">",
+        "<input [% IF b %]checked[% END %] =\">\" onclick=\"[% v %]\">",
+        "<input [% IF b %]checked[% END %]  =\">\" onclick=\"[% v %]\">",
+        "<p title=\"[% IF b %]ok[% ELSIF c %]\" onclick=\"[% END %][% v %]\">",
+        "<input [% FOREACH x IN xs %]title=\"[% x %]\" [% END %]>",
+        "<script>[% IF b %]</scr[% ELSE %]ok[% END %]ipt>[% v %]",
+    ] -> source {
+        test.throws(TemplateFailure) {
+            TemplateLibrary(sources: ["p": source], mode: TemplateMode.html).compiled();
+        };
+    }
+    for [
+        "<input [% IF b %]checked[% END %]>",
+        "<input[% IF b %] checked[% END %]>",
+        "<option [% IF b %]selected[% END %] value=\"[% v %]\">",
+        "<p title=\"[% IF b %]a[% IF c %]b[% END %][% ELSE %]c[% END %][% v %]\">",
+        "<p [% IF b %]title=\"a\"[% ELSE %]title=\"b\"[% END %]>",
+        "<p title=\"[% v %]\" title=\"[% v %]\">",
+        "<script>const n=[% IF b %]1[% ELSE %]2[% END %];</script>",
+    ] -> source {
+        let templates = TemplateLibrary(sources: ["p": source], mode: TemplateMode.html).compiled();
+        for [true, false] -> b {
+            templates.render("p", Field("b", b), Field("c", true), Field("v", "<&"));
+        }
+    }
+}
+
+test "raw text and RCDATA cannot hide script or leave unsafe partials" {
+    for ["script", "ScRiPt", "style", "textarea", "title"] -> tag {
+        for ["<" + tag + "/>", "<" + tag + " class=\"x\" />"] -> partial {
+            test.throws(TemplateFailure) {
+                TemplateLibrary(
+                    sources: ["p": "[% INCLUDE item %][% v %]", "item": partial],
+                    mode: TemplateMode.html
+                ).compiled();
+            };
+        }
+    }
+    for ["textarea", "title"] -> tag {
+        let templates = TemplateLibrary(
+            sources: ["p": "<" + tag + "><a title=\"[% v %]</" + tag + ">"],
+            mode: TemplateMode.html
+        ).compiled();
+        test.is(
+            templates.render("p", Field("v", "<&")),
+            "<" + tag + "><a title=\"&lt;&amp;</" + tag + ">"
+        );
+        test.throws(TemplateFailure) {
+            TemplateLibrary(
+                sources: ["p": "<" + tag + "><a title=\"</" + tag + "><script>[% v %]</script>\">"],
+                mode: TemplateMode.html
+            ).compiled();
+        };
+    }
+    for ["xmp", "iframe", "noembed", "noframes", "noscript", "plaintext"] -> tag {
+        test.throws(TemplateFailure) {
+            TemplateLibrary(
+                sources: ["p": "<" + tag + ">text</" + tag + ">"],
+                mode: TemplateMode.html
+            ).compiled();
+        };
+    }
+    for ["<script><!--<script></script>[% v %]", "<style>x</style ><script>[% v %]"] -> source {
+        test.throws(TemplateFailure) {
+            TemplateLibrary(sources: ["p": source], mode: TemplateMode.html).compiled();
+        };
+    }
+}
+
+test "unterminated quoted attributes report EOF with a complete reason" {
+    let result = try {
+        TemplateLibrary(sources: ["p": "<p>\n<a title=\""], mode: TemplateMode.html).compiled();
+        "accepted";
+    }
+    catch failure is TemplateFailure {
+        failure.text();
+    };
+    test.is(
+        result,
+        "TemplateFailure.unsafe(\"p:2:11\", \"the end of a template must stand in text, not in an unterminated quoted attribute (title)\")"
+    );
+}
+
+test "wrapper final overflow repeated discarded and nested captures are bounded" {
+    let render = (page is string, layout is string, limit is int) is string {
+        TemplateLibrary(
+            sources: ["p": page, "layout": layout, "inner": "[% content %]"],
+            mode: TemplateMode.html,
+            limits: TemplateLimits(output: limit)
+        ).compiled().render("p", Json());
+    };
+    test.throws(TemplateFailure) {
+        render("x[% WRAPPER layout %]abc[% END %]", "[% content %]", 3);
+    };
+    test.throws(TemplateFailure) {
+        render("[% WRAPPER layout %]abc[% END %]", "[% content %][% content %]", 5);
+    };
+    test.is(render("[% WRAPPER layout %]abc[% END %]", "[% content %][% content %]", 6), "abcabc");
+    test.is(render("x[% WRAPPER layout %]abc[% END %]", "z", 3), "xz");
+    test.is(
+        render("[% WRAPPER layout %]a[% WRAPPER inner %]bc[% END %][% END %]", "[% content %]", 3),
+        "abc"
+    );
+    test.throws(TemplateFailure) {
+        render("[% WRAPPER layout %]a[% WRAPPER inner %]bc[% END %][% END %]", "[% content %]", 2);
+    };
+}
+
+test "escaping checks expanded length and JSON loops enforce iterations" {
+    let templates = TemplateLibrary(
+        sources: ["p": "[% v %]"],
+        mode: TemplateMode.html,
+        limits: TemplateLimits(output: 5)
+    ).compiled();
+    test.is(templates.render("p", Field("v", "&")), "&amp;");
+    test.throws(TemplateFailure) {
+        templates.render("p", Field("v", "&&"));
+    };
+    let looping = TemplateLibrary(
+        sources: ["p": "[% FOREACH x IN xs %][% END %]"],
+        mode: TemplateMode.text,
+        limits: TemplateLimits(iterations: 1, data: 1)
+    ).compiled();
+    test.throws(TemplateFailure) {
+        looping.render("p", Json(JsonField("xs", Json(items: (0..10000).map() -> n {
+            Json(n);
+        }))));
+    };
+    test.is(TemplateValue(missing: "x").json().string(), "null");
+    test.is(TemplateValue(markup: "<b>", made: true).json().string(), "\"<b>\"");
+}
+
+test "RCDATA interpolation cannot complete an end tag and comments cannot hide context" {
+    for [
+        "<textarea></text[% v %]area>",
+        "<title></[% v %]>",
+        "<<script>[% v %]</script>",
+        "<?bogus title=\"<script>[% v %]</script>\">",
+        "</ bogus title=\"<script>[% v %]</script>\">",
+        "<!-- > <script>[% v %]</script> -->",
+        "<!bogus><script>[% v %]</script>",
+        "<input checked/onclick=\"[% v %]\">",
+    ] -> source {
+        test.throws(TemplateFailure) {
+            TemplateLibrary(sources: ["p": source], mode: TemplateMode.html).compiled();
+        };
+    }
+    let templates = TemplateLibrary(
+        sources: ["p": "<!DOCTYPE html><!-- <script --><p>[% v %]</p>"],
+        mode: TemplateMode.html
+    ).compiled();
+    test.is(
+        templates.render("p", Field("v", "<&")),
+        "<!DOCTYPE html><!-- <script --><p>&lt;&amp;</p>"
+    );
+}
+
+test "missing entry templates retain requested name and location" {
+    let templates = TemplateLibrary(sources: [:], mode: TemplateMode.text).compiled();
+    let result = try {
+        templates.render("absent", Json());
+    }
+    catch failure is TemplateFailure {
+        failure.text();
+    };
+    test.is(
+        result,
+        "TemplateFailure.include(\"absent:1:1\", \"no template named absent\", \"absent\")"
+    );
+}
+
+test "SVG and MathML roots refuse compilation directly and through includes and wrappers" {
+    let refused = (sources is %string:string) is string {
+        try {
+            TemplateLibrary(sources: sources, mode: TemplateMode.html).compiled();
+            "accepted";
+        }
+        catch failure is TemplateFailure {
+            match failure {
+                case TemplateFailure.unsafe(_at, reason) {
+                    reason;
+                }
+                case _ {
+                    failure.text();
+                }
+            };
+        };
+    };
+    let reason = "SVG and MathML are not checked by this engine";
+    // The review's exact direct and INCLUDE examples.
+    test.is(refused(["page": "<svg><title><script>[% v %]</script></title></svg>"]), reason);
+    test.is(
+        refused([
+            "page": "<svg>[% INCLUDE item %]</svg>",
+            "item": "<title><script>[% v %]</script></title>"
+        ]),
+        reason
+    );
+    for [
+        "<svg[% IF b %][% ELSE %][% END %]><title><script>[% v %]</script></title></svg>",
+        "<math[% IF b %][% END %] class='x'></math>",
+    ] -> source {
+        test.is(refused(["page": source]), reason);
+    }
+    for ["svg", "SVG", "sVg", "math", "MATH", "mAtH"] -> tag {
+        for ["", " class=\"x\"", " data-value='x'", " /", "/"] -> attributes {
+            let foreign = "<" + tag + attributes + "></" + tag + ">";
+            test.is(refused(["page": foreign]), reason);
+            test.is(refused(["page": "[% INCLUDE item %]", "item": foreign]), reason);
+            test.is(
+                refused([
+                    "page": "[% WRAPPER layout %]x[% END %]",
+                    "layout": foreign + "[% content %]"
+                ]),
+                reason
+            );
+            test.is(
+                refused([
+                    "page": "[% WRAPPER layout %]" + foreign + "[% END %]",
+                    "layout": "[% content %]"
+                ]),
+                reason
+            );
+        }
+    }
+    // HTML mode alone checks markup; text templates keep their literal text.
+    let literal = "<svg><title><script>[% v %]</script></title></svg>";
+    test.is(
+        TemplateLibrary(sources: ["p": literal], mode: TemplateMode.text).compiled().render(
+            "p",
+            Field("v", "x")
+        ),
+        "<svg><title><script>x</script></title></svg>"
+    );
+}
+
+test "URL attributes and all meta content refuse interpolation at compile time" {
+    let attributes = [
+        "href",
+        "src",
+        "action",
+        "imagesrcset",
+        "srcset",
+        "ping",
+        "poster",
+        "background",
+        "formaction",
+        "xlink:href",
+        "cite",
+        "data",
+        "codebase",
+        "manifest"
+    ].map() -> attribute {
+        "<p " + attribute.upper() + "='[% v %]'>";
+    };
+    let cases = [
+        "<meta http-equiv=\"refresh\" content=\"0; URL=[% v %]\">",
+        "<META CONTENT='0; URL=[% v %]' HTTP-EQUIV='REFRESH'>",
+        "<meta name=\"description\" content=\"[% v %]\">",
+        "<meta content=\"[% v %]\">",
+        "<link rel=\"preload\" as=\"image\" imagesrcset=\"[% v %]\">",
+    ] + attributes;
+    for cases -> source {
+        let result = try {
+            TemplateLibrary(sources: ["p": source], mode: TemplateMode.html).compiled();
+            "accepted";
+        }
+        catch failure is TemplateFailure {
+            match failure {
+                case TemplateFailure.unsafe(_at, _reason) {
+                    "unsafe";
+                }
+                case _ {
+                    failure.text();
+                }
+            };
+        };
+        test.is(result, "unsafe");
+    }
+    let safe = TemplateLibrary(
+        sources: [
+            "p": "<meta http-equiv=\"refresh\" content=\"0; URL=/home\"><div content=\"[% v %]\">"
+        ],
+        mode: TemplateMode.html
+    ).compiled();
+    test.is(
+        safe.render("p", Field("v", "<&")),
+        "<meta http-equiv=\"refresh\" content=\"0; URL=/home\"><div content=\"&lt;&amp;\">"
+    );
+}
+
+test "complete quoted attributes join without an additional separator" {
+    for [
+        "<div [% IF b %]class=\"a\" [% ELSE %]class=\"b\" [% END %]title=\"[% v %]\">",
+        "<div [% IF b %]class=\"a\"[% ELSE %]class=\"b\"[% END %]title=\"[% v %]\">",
+        "<div [% IF b %]class=\"a\" [% ELSE %]class=\"b\"[% END %]title=\"[% v %]\">",
+        "<div [% IF b %]class='a'[% ELSE %]class='b' [% END %]title='[% v %]'>",
+        "<div [% IF b %]class=\"a\" [% ELSIF c %]class='c'[% ELSE %]class=\"b\" [% END %]title=\"[% v %]\">",
+        "<div [% IF b %]class=\"a\"[% END %]title=\"[% v %]\">",
+        "<div [% IF b %][% IF c %]class='a'[% ELSE %]class='c' [% END %][% ELSE %]class='b'[% END %]title='[% v %]'>",
+        "<div [% IF b %]class='a'[% ELSE %]class='b'[% END %][% IF c %]id='c' [% END %]title='[% v %]'>",
+    ] -> source {
+        let compiled = TemplateLibrary(sources: ["p": source], mode: TemplateMode.html).compiled();
+        for [true, false] -> b {
+            for [true, false] -> c {
+                let output = compiled.render("p", Field("b", b), Field("c", c), Field("v", "<&"));
+                test.is(output.contains("&lt;&amp;"), true);
+            }
+        }
+    }
+    // A definite endpoint must not erase another branch's pending name.
+    for [
+        "<input [% IF b %]class='a'[% ELSE %]checked[% END %]title='[% v %]'>",
+        "<input [% IF b %]checked[% ELSE %]class='b'[% END %]title='[% v %]'>",
+        "<input [% IF b %]class='a'[% ELSE %]checked [% END %]=\"[% v %]\">",
+        "<input [% IF b %]class='a'[% ELSIF c %]class='c'[% ELSE %]checked[% END %]title='[% v %]'>",
+        "<input [% IF b %][% IF c %]class='a'[% ELSE %]checked[% END %][% ELSE %]class='b'[% END %]title='[% v %]'>",
+    ] -> source {
+        test.throws(TemplateFailure) {
+            TemplateLibrary(sources: ["p": source], mode: TemplateMode.html).compiled();
+        };
+    }
+}
+
+test "provider text exceeding remaining output fails before scalar conversion" {
+    let large = (0..20).reduce("x") -> text, _index {
+        text + text;
+    };
+    for [TemplateMode.html, TemplateMode.text] -> mode {
+        for [
+            "[% v %]",
+            "[% v | default('x') %]",
+            "[% absent | default(v) %]",
+            "[% INCLUDE item %]",
+            "[% WRAPPER layout %][% v %][% END %]",
+            "[% v | upper %]",
+        ] -> source {
+            let compiled = TemplateLibrary(
+                sources: ["p": source, "item": "[% v %]", "layout": "[% content %]"],
+                mode: mode,
+                limits: TemplateLimits(output: 1)
+            ).compiled();
+            let result = try {
+                compiled.render("p", Field("v", large));
+            }
+            catch failure is TemplateFailure {
+                FailureText(failure).text();
+            };
+            test.is(result, "limit output characters 1");
+            test.is(
+                compiled.render("p", Field("v", "x")),
+                if source == "[% v | upper %]": "X" else: "x"
+            );
+        }
+        let remaining = TemplateLibrary(
+            sources: ["p": "x[% v %]"],
+            mode: mode,
+            limits: TemplateLimits(output: 1)
+        ).compiled();
+        let result = try {
+            remaining.render("p", Field("v", "y"));
+        }
+        catch failure is TemplateFailure {
+            FailureText(failure).text();
+        };
+        test.is(result, "limit output characters 1");
+        let trimmed = TemplateLibrary(
+            sources: ["p": "[% v | trim %]"],
+            mode: mode,
+            limits: TemplateLimits(output: 1)
+        ).compiled();
+        test.is(trimmed.render("p", Field("v", "  x  ")), "x");
+    }
 }
